@@ -11,14 +11,31 @@ python -m pytest tests/test_optim.py -v
 
 import pytest
 import torch
+from nanochat.common import _is_tpu_available
 
 cuda_available = torch.cuda.is_available()
-pytestmark = pytest.mark.skipif(not cuda_available, reason="optimizer tests require CUDA")
+tpu_available = _is_tpu_available()
+pytestmark = pytest.mark.skipif(not (cuda_available or tpu_available), reason="optimizer tests require CUDA or TPU")
 
-if cuda_available:
+if cuda_available or tpu_available:
     from nanochat.optim import MuonAdamW
 
-DEVICE = "cuda"
+DEVICE = "cuda" if cuda_available else "tpu"
+
+
+def _make_gen(seed: int):
+    if DEVICE == "cuda":
+        return torch.Generator(device=DEVICE).manual_seed(seed), DEVICE
+    return torch.Generator(device="cpu").manual_seed(seed), "cpu"
+
+
+def _randn(shape, seed: int = None, gen_and_dev=None):
+    if gen_and_dev is None:
+        gen, gen_dev = _make_gen(seed)
+    else:
+        gen, gen_dev = gen_and_dev
+    t = torch.randn(shape, generator=gen, device=gen_dev)
+    return t.to(DEVICE) if gen_dev != DEVICE else t
 
 # keep shapes small and reuse them across tests so the fused kernels compile once
 ADAMW_SMALL_SHAPE = (48,)        # numel < 1024 path
@@ -29,9 +46,9 @@ MUON_TALL_SHAPE = (64, 32)
 
 def make_params_and_groups(seed=1337, offset=0.0, targets=None):
     """The menagerie: small/large AdamW params, wide/tall Muon stacks."""
-    gen = torch.Generator(device=DEVICE).manual_seed(seed)
+    gen_and_dev = _make_gen(seed)
     def rand(shape):
-        base = torch.randn(shape, generator=gen, device=DEVICE) * 0.05
+        base = _randn(shape, gen_and_dev=gen_and_dev) * 0.05
         return torch.nn.Parameter(base + offset)
     params = [rand(ADAMW_SMALL_SHAPE), rand(ADAMW_LARGE_SHAPE)]
     params += [rand(MUON_WIDE_SHAPE) for _ in range(3)]
@@ -48,12 +65,12 @@ def make_params_and_groups(seed=1337, offset=0.0, targets=None):
 def test_adamw_matches_torch_reference():
     """Our fused AdamW must agree with torch.optim.AdamW (both decoupled wd)."""
     hypers = dict(lr=0.01, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
-    p_ours = torch.nn.Parameter(torch.randn(64, 32, device=DEVICE))
+    p_ours = torch.nn.Parameter(_randn((64, 32), seed=42))
     p_ref = torch.nn.Parameter(p_ours.detach().clone())
     opt_ours = MuonAdamW([dict(kind="adamw", params=[p_ours], **hypers)])
     opt_ref = torch.optim.AdamW([p_ref], **hypers)
     for step in range(10):
-        grad = torch.randn(p_ours.shape, generator=torch.Generator(device=DEVICE).manual_seed(step), device=DEVICE)
+        grad = _randn(p_ours.shape, seed=step)
         p_ours.grad = grad.clone()
         p_ref.grad = grad.clone()
         opt_ours.step()
@@ -68,9 +85,9 @@ def test_determinism():
         params, groups = make_params_and_groups()
         opt = MuonAdamW(groups)
         for step in range(5):
-            gen = torch.Generator(device=DEVICE).manual_seed(step)
+            gen_and_dev = _make_gen(step)
             for p in params:
-                p.grad = torch.randn(p.shape, generator=gen, device=DEVICE) * 0.01
+                p.grad = _randn(p.shape, gen_and_dev=gen_and_dev) * 0.01
             opt.step()
         results.append([p.detach().clone() for p in params])
     for pa, pb in zip(*results):
@@ -105,10 +122,10 @@ def test_muon_update_is_orthogonalized():
     p = torch.nn.Parameter(torch.zeros(MUON_WIDE_SHAPE, device=DEVICE))
     group = dict(kind="muon", params=[p], lr=1.0, momentum=0.0, ns_steps=5, beta2=1.0, weight_decay=0.0)
     opt = MuonAdamW([group])
-    p.grad = torch.randn(p.shape, generator=torch.Generator(device=DEVICE).manual_seed(0), device=DEVICE)
+    p.grad = _randn(p.shape, seed=0)
     opt.step()
     # with lr=1, wd=0: p_new = -update, so the update is just -p
-    svals = torch.linalg.svdvals(-p.detach().float())
+    svals = torch.linalg.svdvals(-p.detach().float().cpu())
     # NorMuon variance reduction rescales the magnitude, so normalize by the mean
     svals = svals / svals.mean()
     assert svals.max() / svals.min() < 4.0, f"update far from semi-orthogonal: {svals}"

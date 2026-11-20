@@ -154,7 +154,7 @@ class Block(nn.Module):
 
 
 class GPT(nn.Module):
-    def __init__(self, config, pad_vocab_size_to=64):
+    def __init__(self, config, pad_vocab_size_to=256):
         """
         NOTE a major footgun: this __init__ function runs in meta device context (!!)
         Therefore, any calculations inside here are shapes and dtypes only, no actual data.
@@ -535,8 +535,12 @@ class GPT(nn.Module):
         device = self.get_device()
         rng = None
         if temperature > 0:
-            rng = torch.Generator(device=device)
-            rng.manual_seed(seed)
+            try:
+                rng = torch.Generator(device=device)
+                rng.manual_seed(seed)
+            except RuntimeError:
+                rng = None
+                torch.manual_seed(seed)
         ids = torch.tensor([tokens], dtype=torch.long, device=device) # add batch dim
         for _ in range(max_tokens):
             logits = self.forward(ids) # (B, T, vocab_size)

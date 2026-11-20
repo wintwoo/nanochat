@@ -275,5 +275,9 @@ def get_token_bytes(device="cpu"):
     token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")
     assert os.path.exists(token_bytes_path), f"Token bytes not found at {token_bytes_path}? It gets written by tok_train.py"
     with open(token_bytes_path, "rb") as f:
-        token_bytes = torch.load(f, map_location=device)
+        device_type = device.type if isinstance(device, torch.device) else str(device)
+        if device_type.startswith("tpu"):
+            token_bytes = torch.load(f, map_location="cpu").to(device)
+        else:
+            token_bytes = torch.load(f, map_location=device)
     return token_bytes

@@ -10,10 +10,59 @@ import torch
 import torch.distributed as dist
 from filelock import FileLock
 
+if not torch.cuda.is_available():
+    try:
+        import torch_tpu  # noqa: F401
+    except ImportError:
+        pass
+
 # The dtype used for compute (matmuls, activations). Master weights stay fp32 for optimizer precision.
 # Linear layers cast their weights to this dtype in forward, replacing torch.amp.autocast.
 # Override with NANOCHAT_DTYPE env var: "bfloat16", "float16", "float32"
 _DTYPE_MAP = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
+
+def _is_tpu_available() -> bool:
+    if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+        acc = torch.accelerator.current_accelerator()
+        return getattr(acc, "type", None) == "tpu"
+    return False
+
+def _disable_tpu_torch_disk_caches() -> None:
+    """Disable PyTorch's on-disk AOTAutograd/Inductor caches on TPU.
+
+    TorchTpuCompiledExecutable pickles serialized PJRT executables whose device_assignment,
+    XLA flags, and libtpu build are not hashed by PyTorch's disk cache keys, causing stale
+    executable reuse across chip counts, topologies, or XLA settings ("local device count is 0").
+    TorchDynamo's in-memory frame cache and TorchTPU's own Tier-1/Tier-2 (/dev/shm) XLA
+    compilation caches remain active and hash all TPU/XLA keys properly.
+    """
+    if (
+        "TORCH_COMPILE_FORCE_DISABLE_CACHES" in os.environ
+        or "TORCHINDUCTOR_FORCE_DISABLE_CACHES" in os.environ
+    ):
+        return
+    try:
+        torch.compiler.config.force_disable_caches = True
+    except Exception:
+        pass
+    try:
+        torch._functorch.config.enable_autograd_cache = False
+    except Exception:
+        pass
+
+if _is_tpu_available():
+    _disable_tpu_torch_disk_caches()
+
+def get_tpu_device_name() -> str:
+    if hasattr(torch, "tpu") and hasattr(torch.tpu, "get_device_properties"):
+        try:
+            name = torch.tpu.get_device_properties().name
+            if name:
+                return str(name)
+        except Exception:
+            pass
+    return os.environ.get("TPU_ACCELERATOR_TYPE", "TPU v6e")
+
 def _detect_compute_dtype():
     env = os.environ.get("NANOCHAT_DTYPE")
     if env is not None:
@@ -27,8 +76,10 @@ def _detect_compute_dtype():
         # fp16 training requires GradScaler (not yet implemented), so fall back to fp32.
         # Users can still force fp16 via NANOCHAT_DTYPE=float16 if they know what they're doing.
         return torch.float32, f"auto-detected: CUDA SM {capability[0]}{capability[1]} (pre-Ampere, bf16 not supported, using fp32)"
+    if _is_tpu_available():
+        return torch.bfloat16, "auto-detected: TPU (bf16 supported)"
     # Note: MPS on recent macOS also handles bf16 fine, opt in via NANOCHAT_DTYPE=bfloat16
-    return torch.float32, "auto-detected: no CUDA (CPU/MPS)"
+    return torch.float32, "auto-detected: no CUDA/TPU (CPU/MPS)"
 COMPUTE_DTYPE, COMPUTE_DTYPE_REASON = _detect_compute_dtype()
 
 class ColoredFormatter(logging.Formatter):
@@ -161,9 +212,11 @@ def get_dist_info():
         return False, 0, 0, 1
 
 def autodetect_device_type():
-    # prefer to use CUDA if available, otherwise use MPS, otherwise fallback on CPU
+    # prefer to use CUDA if available, then TPU, then MPS, otherwise fallback on CPU
     if torch.cuda.is_available():
         device_type = "cuda"
+    elif _is_tpu_available():
+        device_type = "tpu"
     elif torch.backends.mps.is_available():
         device_type = "mps"
     else:
@@ -171,37 +224,49 @@ def autodetect_device_type():
     print0(f"Autodetected device type: {device_type}")
     return device_type
 
-def compute_init(device_type="cuda"): # cuda|cpu|mps
+def compute_init(device_type="cuda"): # cuda|tpu|cpu|mps
     """Basic initialization that we keep doing over and over, so make common."""
 
-    assert device_type in ["cuda", "mps", "cpu"], "Invalid device type atm"
+    assert device_type in ["cuda", "tpu", "mps", "cpu"], f"Invalid device type: {device_type}"
     if device_type == "cuda":
         assert torch.cuda.is_available(), "Your PyTorch installation is not configured for CUDA but device_type is 'cuda'"
+    if device_type == "tpu":
+        assert _is_tpu_available(), "Your PyTorch installation is not configured for TPU (torch_tpu) but device_type is 'tpu'"
     if device_type == "mps":
         assert torch.backends.mps.is_available(), "Your PyTorch installation is not configured for MPS but device_type is 'mps'"
-
-    # Reproducibility
-    # Note that we set the global seeds here, but most of the code uses explicit rng objects.
-    # The only place where global rng might be used is nn.Module initialization of the model weights.
-    torch.manual_seed(42)
-    if device_type == "cuda":
-        torch.cuda.manual_seed(42)
-    # skipping full reproducibility for now, possibly investigate slowdown later
-    # torch.use_deterministic_algorithms(True)
 
     # Precision
     if device_type == "cuda":
         torch.set_float32_matmul_precision("high") # uses tf32 instead of fp32 for matmuls, see https://docs.pytorch.org/docs/stable/generated/torch.set_float32_matmul_precision.html
 
-    # Distributed setup: Distributed Data Parallel (DDP), optional, and requires CUDA
+    # Distributed setup: Distributed Data Parallel (DDP), optional
     is_ddp_requested, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     if is_ddp_requested and device_type == "cuda":
         device = torch.device("cuda", ddp_local_rank)
         torch.cuda.set_device(device)  # make "cuda" default to this device
         dist.init_process_group(backend="nccl", device_id=device)
         dist.barrier()
+    elif device_type == "tpu":
+        # TorchTPU uses one process per TPU core; each worker binds to torch.device("tpu")
+        # and communicates over ICI/DCN via the tpu_dist c10d backend.
+        if is_ddp_requested:
+            dist.init_process_group(backend="tpu_dist")
+        device = torch.device("tpu")
+        if is_ddp_requested:
+            dist.barrier()
     else:
         device = torch.device(device_type) # mps|cpu
+
+    # Reproducibility (seeded after distributed init so every rank initializes identical weights)
+    # Note that we set the global seeds here, but most of the code uses explicit rng objects.
+    # The only place where global rng might be used is nn.Module initialization of the model weights.
+    torch.manual_seed(42)
+    if device_type == "cuda":
+        torch.cuda.manual_seed(42)
+    elif device_type == "tpu" and hasattr(torch, "tpu") and hasattr(torch.tpu, "manual_seed_all"):
+        torch.tpu.manual_seed_all(42)
+    # skipping full reproducibility for now, possibly investigate slowdown later
+    # torch.use_deterministic_algorithms(True)
 
     if ddp_rank == 0:
         logger.info(f"Distributed world size: {ddp_world_size}")
@@ -210,6 +275,8 @@ def compute_init(device_type="cuda"): # cuda|cpu|mps
 
 def compute_cleanup():
     """Companion function to compute_init, to clean things up before script exit"""
+    if _is_tpu_available() and hasattr(torch, "accelerator"):
+        torch.accelerator.synchronize()
     if is_ddp_initialized():
         dist.destroy_process_group()
 
@@ -265,6 +332,9 @@ def get_peak_flops(device_name: str) -> float:
         (["5090"], 209.5e12),
         (["4090"], 165.2e12),
         (["3090"], 71e12),
+        # Google Cloud TPU v6e (Trillium) - 918 TFLOPs BF16 per chip
+        (["v6e"], 918e12),
+        (["trillium"], 918e12),
     )
     for patterns, flops in _PEAK_FLOPS_TABLE:
         if all(p in name for p in patterns):
@@ -318,6 +388,9 @@ def get_peak_bandwidth(device_name: str) -> float:
         (["5090"], 1.79e12),
         (["4090"], 1.01e12),
         (["3090"], 936e9),
+        # Google Cloud TPU v6e (Trillium) - 1638 GB/s HBM per chip
+        (["v6e"], 1638e9),
+        (["trillium"], 1638e9),
     )
     for patterns, bandwidth in _PEAK_BANDWIDTH_TABLE:
         if all(p in name for p in patterns):

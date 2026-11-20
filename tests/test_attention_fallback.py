@@ -16,6 +16,7 @@ Note on test structure:
 import torch
 import pytest
 import nanochat.flash_attention as fa_module
+from nanochat.common import _is_tpu_available
 from nanochat.flash_attention import flash_attn, HAS_FA3
 from nanochat.engine import KVCache
 
@@ -254,8 +255,8 @@ class TestFA3VsSDPA:
 class TestSDPAOnly:
     """Test SDPA fallback works correctly. Runs on any device."""
 
-    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-    DTYPE = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    DEVICE = "cuda" if torch.cuda.is_available() else ("tpu" if _is_tpu_available() else "cpu")
+    DTYPE = torch.bfloat16 if (torch.cuda.is_available() or _is_tpu_available()) else torch.float32
 
     def test_basic_forward(self):
         """Test SDPA forward pass produces valid output."""
