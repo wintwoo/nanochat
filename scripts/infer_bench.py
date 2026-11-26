@@ -36,10 +36,20 @@ Examples:
 
 import argparse
 import json
+import os
 import time
 import torch
 
-from nanochat.common import compute_init, compute_cleanup, autodetect_device_type, get_peak_bandwidth, get_peak_flops
+from nanochat.common import (
+    compute_init,
+    compute_cleanup,
+    autodetect_device_type,
+    get_peak_bandwidth,
+    get_peak_flops,
+    get_tpu_device_name,
+    get_tpu_hbm_bytes,
+    create_tpu_profiler,
+)
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
 
@@ -52,11 +62,18 @@ def weight_bytes(model):
     """Bytes of parameters as stored (each decode step reads all of them)."""
     return sum(p.numel() * p.element_size() for p in model.parameters())
 
+def _sync_device(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "tpu":
+        torch.accelerator.synchronize()
+
 def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature):
     """Run one timed generation. Returns dict of measurements."""
     device = engine.model.get_device()
-    torch.cuda.reset_peak_memory_stats(device)
-    torch.cuda.synchronize(device)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    _sync_device(device)
 
     generator = engine.generate(prompt_tokens, num_samples=batch_size,
                                 max_tokens=decode_tokens, temperature=temperature)
@@ -64,21 +81,36 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
     # batch_size rows, and samples the first token: that is the TTFT.
     t_start = time.perf_counter()
     next(generator)
-    torch.cuda.synchronize(device)
+    _sync_device(device)
     ttft = time.perf_counter() - t_start
 
     # Every subsequent next() is one decode step for all rows.
+    prof_dir = os.environ.get("NANOCHAT_PROFILE_DIR", "").strip()
+    prof_bs = int(os.environ.get("NANOCHAT_PROFILE_BATCH_SIZE", "-1"))
+    do_prof = (device.type == "tpu" and bool(prof_dir) and batch_size == prof_bs and decode_tokens >= 32)
+    active_prof = None
     step_times = []
+    step_idx = 0
     while True:
+        if do_prof and step_idx == 10:
+            _sync_device(device)
+            active_prof = create_tpu_profiler(prof_dir, worker_rank=f"bs{batch_size}")
+            active_prof.__enter__()
         t0 = time.perf_counter()
         try:
             next(generator)
         except StopIteration:
             break
-        torch.cuda.synchronize(device)
+        _sync_device(device)
         step_times.append(time.perf_counter() - t0)
+        step_idx += 1
+        if active_prof is not None and step_idx == 25:
+            active_prof.__exit__(None, None, None)
+            active_prof = None
+    if active_prof is not None:
+        active_prof.__exit__(None, None, None)
 
-    peak_vram = torch.cuda.max_memory_allocated(device)
+    peak_vram = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0
     return dict(ttft=ttft, step_times=step_times, peak_vram=peak_vram)
 
 def build_prompt(tokenizer, num_tokens):
@@ -103,16 +135,19 @@ def main():
     parser.add_argument("--decode-tokens", type=int, default=256, help="Tokens to generate per row")
     parser.add_argument("--batch-sizes", type=str, default="1,8,32,128", help="Comma-separated decode batch sizes")
     parser.add_argument("-t", "--temperature", type=float, default=0.0)
+    parser.add_argument("--device-type", type=str, default="", choices=["", "cuda", "tpu"], help="cuda|tpu (empty = autodetect)")
+    parser.add_argument("--paged-attention", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable TPU Pallas paged attention (default: NANOCHAT_TPU_PAGED_ATTENTION=1)")
+    parser.add_argument("--compile-decode", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable compiled static-shape decode on TPU (default: enabled on TPU)")
     args = parser.parse_args()
 
-    device_type = autodetect_device_type()
-    assert device_type == "cuda", "infer_bench currently assumes a CUDA GPU (for timing and VRAM measurement)"
+    device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+    assert device_type in ("cuda", "tpu"), f"infer_bench requires CUDA or TPU, got {device_type!r}"
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
-    assert ddp_world_size == 1, "infer_bench is a single GPU benchmark, run without torchrun"
+    assert ddp_world_size == 1, "infer_bench is a single-device benchmark, run without torchrun"
 
     model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag, step=args.step)
     config = model.config
-    engine = Engine(model, tokenizer)
+    engine = Engine(model, tokenizer, use_paged_attention=args.paged_attention, compile_decode=args.compile_decode)
 
     # Clamp the prompt so prompt + decode fits in the training context
     max_prompt = config.sequence_len - args.decode_tokens
@@ -123,10 +158,16 @@ def main():
 
     # ------------------------------------------------------------------------
     # Static card: inference cost implied by the architecture, before measuring
-    device_name = torch.cuda.get_device_name(device)
+    if device_type == "cuda":
+        device_name = torch.cuda.get_device_name(device)
+        total_vram = torch.cuda.get_device_properties(device).total_memory
+        accel_label = "GPU"
+    else:
+        device_name = get_tpu_device_name()
+        total_vram = get_tpu_hbm_bytes(device_name)
+        accel_label = "TPU"
     peak_bw = get_peak_bandwidth(device_name)
     peak_flops = get_peak_flops(device_name)
-    total_vram = torch.cuda.get_device_properties(device).total_memory
     w_bytes = weight_bytes(model)
     num_params = sum(p.numel() for p in model.parameters())
     kv_store = model.kv_bytes_per_token()
@@ -140,7 +181,7 @@ def main():
     print("=" * 100)
     print(f"Model: {args.source} {meta.get('model_tag', '')} (step {meta['step']}) | "
           f"depth {config.n_layer}, dim {config.n_embd}, heads {config.n_head}, kv heads {config.n_kv_head} (GQA)")
-    print(f"GPU: {device_name} | peak bandwidth {peak_bw/1e12:.2f} TB/s | peak compute {peak_flops/1e12:.0f} TFLOPS | VRAM {total_vram/2**30:.0f} GiB")
+    print(f"{accel_label}: {device_name} | peak bandwidth {peak_bw/1e12:.2f} TB/s | peak compute {peak_flops/1e12:.0f} TFLOPS | HBM/VRAM {total_vram/2**30:.0f} GiB")
     print("-" * 100)
     dtype_counts = {}
     for p in model.parameters():

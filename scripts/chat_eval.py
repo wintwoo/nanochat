@@ -13,7 +13,7 @@ from functools import partial
 import torch
 import torch.distributed as dist
 
-from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type
+from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type, pad_length_to_bucket
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
 
@@ -105,8 +105,13 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
         conversations = [task_object[ii] for ii in range(i0, i1)]
         prompt_ids = [tokenizer.render_for_completion(conversation) for conversation in conversations] # TODO: remake the way this works
         max_length = max(len(ids) for ids in prompt_ids)
+        if device.type == "tpu":
+            # Pad to power-of-2 length buckets and full batch_size so OpenXLA reuses static shapes
+            max_length = pad_length_to_bucket(max_length)
         answer_time_positions = [len(ids) - 1 for ids in prompt_ids] # where the last token is (and the predicted answer)
         padded_prompt_ids = [ids + [bos] * (max_length - len(ids)) for ids in prompt_ids]
+        if device.type == "tpu" and len(padded_prompt_ids) < batch_size:
+            padded_prompt_ids.extend([[bos] * max_length] * (batch_size - len(padded_prompt_ids)))
         prompt_ids = torch.tensor(padded_prompt_ids, dtype=torch.long, device=device)
 
         # Get the logits for the whole batch of conversations in parallel (efficiency win here)
@@ -189,7 +194,7 @@ if __name__ == "__main__":
     parser.add_argument('-g', '--model-tag', type=str, default=None, help='Model tag to load')
     parser.add_argument('-s', '--step', type=int, default=None, help='Step to load')
     parser.add_argument('-x', '--max-problems', type=int, default=None, help='Max problems to evaluate')
-    parser.add_argument('--device-type', type=str, default='', choices=['cuda', 'cpu', 'mps'], help='Device type for evaluation: cuda|cpu|mps. empty => autodetect')
+    parser.add_argument('--device-type', type=str, default='', choices=['cuda', 'tpu', 'cpu', 'mps'], help='Device type for evaluation: cuda|tpu|cpu|mps. empty => autodetect')
     args = parser.parse_args()
 
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type

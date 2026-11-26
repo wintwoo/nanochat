@@ -21,7 +21,7 @@ from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_model, load_optimizer_state
 from nanochat.loss_eval import evaluate_bpb
 import torch.distributed as dist
-from nanochat.flash_attention import HAS_FA3
+from nanochat.flash_attention import HAS_FA3, USE_SPLASH
 from nanochat.engine import Engine
 from scripts.chat_eval import run_chat_eval
 
@@ -95,7 +95,9 @@ use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-sft", name=args.run, config=user_config)
 
 # Flash Attention status
-if not HAS_FA3:
+if USE_SPLASH and device_type == "tpu":
+    print0("✓ Using Pallas Splash Attention (torch.tpu.ops.splash_sdpa) on TPU.")
+elif not HAS_FA3:
     print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback. Training will be less efficient.")
 
 # Load the model and tokenizer
@@ -285,24 +287,24 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
             if consumed >= dataset_size:
                 last_step = True
 
-        # Build tensors
+        # Build tensors and apply loss/padding masks on CPU before HtoD transfer
+        # (avoids dynamic on-device masked scatters and variable-length slice recompiles on TPU)
         use_cuda = device_type == "cuda"
-        batch_tensor = torch.tensor(rows, dtype=torch.long, pin_memory=use_cuda)
-        inputs = batch_tensor[:, :-1].to(device=device, dtype=torch.int32, non_blocking=use_cuda).contiguous()
-        targets = batch_tensor[:, 1:].to(device=device, dtype=torch.int64, non_blocking=use_cuda).contiguous()
-
-        # Apply the loss mask from render_conversation (mask=1 for assistant completions,
-        # mask=0 for user prompts, BOS, special tokens, tool outputs). mask[1:] aligns
-        # with targets (shifted by 1). Unmasked positions get -1 (ignore_index).
+        batch_tensor = torch.tensor(rows, dtype=torch.long)
+        targets_cpu = batch_tensor[:, 1:].clone()
         mask_tensor = torch.tensor(mask_rows, dtype=torch.int8)
-        mask_targets = mask_tensor[:, 1:].to(device=device)
-        targets[mask_targets == 0] = -1
-
-        # Mask out padding positions in targets (set to -1 = ignore_index)
-        # For each row, positions >= (content_length - 1) in targets should be masked
+        targets_cpu[mask_tensor[:, 1:] == 0] = -1
         for i, content_len in enumerate(row_lengths):
             if content_len < row_capacity:
-                targets[i, content_len-1:] = -1
+                targets_cpu[i, content_len-1:] = -1
+
+        inputs_cpu = batch_tensor[:, :-1].to(dtype=torch.int32).contiguous()
+        targets_cpu = targets_cpu.contiguous()
+        if use_cuda:
+            inputs_cpu = inputs_cpu.pin_memory()
+            targets_cpu = targets_cpu.pin_memory()
+        inputs = inputs_cpu.to(device=device, non_blocking=use_cuda)
+        targets = targets_cpu.to(device=device, non_blocking=use_cuda)
 
         yield inputs, targets
 
@@ -437,7 +439,8 @@ while True:
     for micro_step in range(grad_accum_steps):
         loss = model(x, y)
         train_loss = loss.detach() # for logging
-        loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
+        if grad_accum_steps > 1:
+            loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
             scaler.scale(loss).backward()
         else:

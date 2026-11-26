@@ -17,8 +17,21 @@ import signal
 import warnings
 from contextlib import contextmanager
 from collections import deque
-from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
+from nanochat.common import (
+    compute_init,
+    compute_cleanup,
+    autodetect_device_type,
+    COMPUTE_DTYPE,
+    pad_length_to_bucket,
+    tpu_paged_attention_enabled,
+)
 from nanochat.checkpoint_manager import load_model
+from nanochat.flash_attention import (
+    DEFAULT_PAGE_SIZE,
+    can_use_tpu_paged_attention,
+    rpa_padded_kv_heads,
+    warmup_tpu_paged_attention_op,
+)
 
 # -----------------------------------------------------------------------------
 # Calculator tool helpers
@@ -81,43 +94,132 @@ def use_calculator(expr):
 # -----------------------------------------------------------------------------
 class KVCache:
     """
-    KV Cache designed for Flash Attention 3's flash_attn_with_kvcache API.
+    KV Cache designed for Flash Attention 3 and static-shape TPU inference.
 
-    Key differences from FA2-style cache:
+    Key properties:
     - Tensors are (B, T, H, D) not (B, H, T, D)
-    - FA3 updates the cache in-place during flash_attn_with_kvcache
-    - Position tracked per batch element via cache_seqlens tensor
+    - Tracks position on host (`_pos`) in lockstep with `cache_seqlens` (int32 on device)
+      so `get_pos()` never forces a blocking device-to-host `.item()` sync
+    - On TPU, when `use_paged_attention` is enabled (default ON via
+      `NANOCHAT_TPU_PAGED_ATTENTION=1`) and geometry is compatible (`head_dim % 128 == 0`,
+      `seq_len % page_size == 0`, `bfloat16`), allocates contiguous interleaved `kv_pages`
+      for Pallas `ragged_paged_attention` and exposes zero-copy `k_cache`/`v_cache` views.
     """
 
-    def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype):
+    def __init__(
+        self,
+        batch_size,
+        num_heads,
+        seq_len,
+        head_dim,
+        num_layers,
+        device,
+        dtype,
+        use_paged_attention=None,
+        page_size=DEFAULT_PAGE_SIZE,
+    ):
         self.batch_size = batch_size
         self.max_seq_len = seq_len
         self.n_layers = num_layers
         self.n_heads = num_heads
         self.head_dim = head_dim
-        # Pre-allocate cache tensors: (n_layers, B, T, H, D)
-        self.k_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
-        self.v_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
-        # Current sequence length per batch element (FA3 needs int32)
+        self.page_size = page_size
+        dev_type = device.type if isinstance(device, torch.device) else str(device)
+        self._is_tpu = dev_type.startswith("tpu")
+        want_paged = tpu_paged_attention_enabled() if use_paged_attention is None else bool(use_paged_attention)
+        self.use_paged = (
+            self._is_tpu
+            and want_paged
+            and can_use_tpu_paged_attention(head_dim, seq_len, dtype, page_size=page_size)
+        )
+        if self._is_tpu:
+            # Pre-register TPU Pallas/JAX KV-cache custom ops before torch.compile traces
+            warmup_tpu_paged_attention_op()
+        if self.use_paged:
+            self.n_heads_padded = rpa_padded_kv_heads(num_heads)
+            self.pages_per_seq = seq_len // page_size
+            total_pages = batch_size * self.pages_per_seq
+            # Allocate independent per-layer 4D tensors (no stacked 5D base tensor and no
+            # persistent k_cache/v_cache views) so XLA can donate buffers in-place with zero copies.
+            self.kv_pages_layers = [
+                torch.zeros(
+                    total_pages, page_size, 2 * self.n_heads_padded, head_dim,
+                    device=device, dtype=dtype,
+                )
+                for _ in range(num_layers)
+            ]
+            self.k_cache_layers = None
+            self.v_cache_layers = None
+            self.kv_pages = None
+            self.k_cache = None
+            self.v_cache = None
+            self.page_indices = torch.arange(
+                total_pages, dtype=torch.int32, device=device
+            ).view(batch_size, self.pages_per_seq)
+        elif self._is_tpu:
+            self.n_heads_padded = num_heads
+            self.pages_per_seq = 0
+            self.kv_pages_layers = None
+            # Independent per-layer 4D buffers eliminate 5D slice/writeback copies during compiled decode
+            self.k_cache_layers = [
+                torch.zeros(batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
+                for _ in range(num_layers)
+            ]
+            self.v_cache_layers = [
+                torch.zeros(batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
+                for _ in range(num_layers)
+            ]
+            self.kv_pages = None
+            self.k_cache = None
+            self.v_cache = None
+            self.page_indices = None
+        else:
+            self.n_heads_padded = num_heads
+            self.pages_per_seq = 0
+            self.kv_pages_layers = None
+            self.k_cache_layers = None
+            self.v_cache_layers = None
+            self.kv_pages = None
+            self.page_indices = None
+            # Pre-allocate cache tensors: (n_layers, B, T, H, D)
+            self.k_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
+            self.v_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
+        # Current sequence length per batch element (FA3 / TPU ops need int32)
         self.cache_seqlens = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        self._pos = 0
         # Previous token's normalized embedding for smear (set by model forward pass)
         self.prev_embedding = None
 
     def reset(self):
         """Reset cache to empty state."""
         self.cache_seqlens.zero_()
+        self._pos = 0
         self.prev_embedding = None
 
     def get_pos(self):
-        """Get current position (assumes all batch elements at same position)."""
-        return self.cache_seqlens[0].item()
+        """Get current position on host without triggering a device-to-host sync."""
+        return self._pos
 
     def get_layer_cache(self, layer_idx):
         """Return (k_cache, v_cache) views for a specific layer."""
+        if self.kv_pages_layers is not None:
+            kv_view = self.kv_pages_layers[layer_idx].view(
+                self.batch_size, self.max_seq_len, self.n_heads_padded, 2, self.head_dim
+            )
+            return kv_view[:, :, :self.n_heads, 0, :], kv_view[:, :, :self.n_heads, 1, :]
+        if self.k_cache_layers is not None:
+            return self.k_cache_layers[layer_idx], self.v_cache_layers[layer_idx]
         return self.k_cache[layer_idx], self.v_cache[layer_idx]
+
+    def get_layer_paged_cache(self, layer_idx):
+        """Return (kv_pages, page_indices, page_size) for Pallas paged attention, or (None, None, page_size)."""
+        if not self.use_paged:
+            return None, None, self.page_size
+        return self.kv_pages_layers[layer_idx], self.page_indices, self.page_size
 
     def advance(self, num_tokens):
         """Advance the cache position by num_tokens."""
+        self._pos += int(num_tokens)
         self.cache_seqlens += num_tokens
 
     def prefill(self, other):
@@ -129,9 +231,32 @@ class KVCache:
         assert self.n_layers == other.n_layers and self.n_heads == other.n_heads and self.head_dim == other.head_dim
         assert self.max_seq_len >= other.max_seq_len
         other_pos = other.get_pos()
-        self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
-        self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
+        if self.use_paged:
+            for i in range(self.n_layers):
+                src_k, src_v = other.get_layer_cache(i)
+                src_k = src_k[:, :other_pos, :, :]
+                src_v = src_v[:, :other_pos, :, :]
+                if self.n_heads_padded != self.n_heads:
+                    src_k = F.pad(src_k, (0, 0, 0, self.n_heads_padded - self.n_heads))
+                    src_v = F.pad(src_v, (0, 0, 0, self.n_heads_padded - self.n_heads))
+                kv_pair = torch.stack([src_k, src_v], dim=-2).reshape(
+                    other.batch_size, other_pos, 2 * self.n_heads_padded, self.head_dim
+                )
+                dst_flat = self.kv_pages_layers[i].view(
+                    self.batch_size, self.max_seq_len, 2 * self.n_heads_padded, self.head_dim
+                )
+                dst_flat[:, :other_pos, :, :] = kv_pair
+        elif self.k_cache_layers is not None or other.k_cache_layers is not None or other.kv_pages_layers is not None:
+            for i in range(self.n_layers):
+                dst_k, dst_v = self.get_layer_cache(i)
+                src_k, src_v = other.get_layer_cache(i)
+                dst_k[:, :other_pos, :, :] = src_k[:, :other_pos, :, :]
+                dst_v[:, :other_pos, :, :] = src_v[:, :other_pos, :, :]
+        else:
+            self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
+            self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
         self.cache_seqlens.fill_(other_pos)
+        self._pos = other_pos
         # Copy smear state: expand batch=1 prev_embedding to num_samples
         if other.prev_embedding is not None:
             self.prev_embedding = other.prev_embedding.expand(self.batch_size, -1, -1).clone()
@@ -168,19 +293,33 @@ class RowState:
 
 class Engine:
 
-    def __init__(self, model, tokenizer):
+    def __init__(self, model, tokenizer, use_paged_attention=None, compile_decode=None):
         self.model = model
         self.tokenizer = tokenizer # needed for tool use
+        self.use_paged_attention = use_paged_attention
+        device = model.get_device()
+        dev_type = device.type if isinstance(device, torch.device) else str(device)
+        self.compile_decode = (dev_type == "tpu") if compile_decode is None else bool(compile_decode)
+        self._compiled_decode = None
+        if self.compile_decode and dev_type == "tpu" and hasattr(model, "forward_decode"):
+            self._compiled_decode = torch.compile(model.forward_decode, backend="tpu", dynamic=False)
 
     @torch.inference_mode()
     def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42):
         """Same as generate, but does single prefill and then clones the KV cache."""
         assert isinstance(tokens, list) and isinstance(tokens[0], int), "expecting list of ints"
         device = self.model.get_device()
+        dev_type = device.type if isinstance(device, torch.device) else str(device)
         # Allocate the KV cache in the compute dtype so it matches what the forward pass emits
         dtype = COMPUTE_DTYPE
-        rng = torch.Generator(device=device)
-        rng.manual_seed(seed)
+        try:
+            rng = torch.Generator(device=device)
+            rng.manual_seed(seed)
+        except RuntimeError:
+            rng = None
+            torch.manual_seed(seed)
+            if dev_type == "tpu" and hasattr(torch, "tpu") and hasattr(torch.tpu, "manual_seed_all"):
+                torch.tpu.manual_seed_all(seed)
 
         # Get the special tokens we need to coordinate the tool use state machine
         get_special = lambda s: self.tokenizer.encode_special(s)
@@ -199,6 +338,7 @@ class Engine:
             seq_len=len(tokens),
             device=device,
             dtype=dtype,
+            use_paged_attention=False,
             **kv_model_kwargs,
         )
         ids = torch.tensor([tokens], dtype=torch.long, device=device)
@@ -207,11 +347,16 @@ class Engine:
 
         # 2) Replicate the KV cache for each sample/row
         kv_length_hint = (len(tokens) + max_tokens) if max_tokens is not None else self.model.config.sequence_len
+        if dev_type == "tpu":
+            # Round decode cache length to a fixed power-of-2 bucket (>= 128, multiple of page_size)
+            # so compiled static-shape decode reuses the same XLA executable across prompts.
+            kv_length_hint = pad_length_to_bucket(max(kv_length_hint, len(tokens)))
         kv_cache_decode = KVCache(
             batch_size=num_samples,
             seq_len=kv_length_hint,
             device=device,
             dtype=dtype,
+            use_paged_attention=self.use_paged_attention,
             **kv_model_kwargs,
         )
         kv_cache_decode.prefill(kv_cache_prefill)
@@ -270,9 +415,47 @@ class Engine:
             yield token_column, token_masks
             num_generated += 1
 
+            # Skip trailing forward pass if we are about to stop on next iteration
+            if (max_tokens is not None and num_generated >= max_tokens) or all(state.completed for state in row_states):
+                continue
+
             # Prepare logits for next iteration
             ids = torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1)
-            logits = self.model.forward(ids, kv_cache=kv_cache_decode)[:, -1, :]  # (B, vocab_size)
+            if self._compiled_decode is not None and (kv_cache_decode.use_paged or kv_cache_decode.k_cache_layers is not None):
+                if kv_cache_decode.use_paged:
+                    res = self._compiled_decode(
+                        ids,
+                        kv_cache_decode.cache_seqlens,
+                        kv_cache_decode.prev_embedding,
+                        kv_cache_decode.page_indices,
+                        kv_cache_decode.page_size,
+                        *kv_cache_decode.kv_pages_layers,
+                    )
+                    logits_step, next_prev = res[0], res[1]
+                    kv_cache_decode.kv_pages_layers = list(res[2:])
+                else:
+                    # Interleave (k_i, v_i) in layer order to match forward_decode traversal
+                    # and output tuple ordering for 1:1 XLA input-output buffer donation.
+                    kv_interleaved = []
+                    for k_buf, v_buf in zip(kv_cache_decode.k_cache_layers, kv_cache_decode.v_cache_layers):
+                        kv_interleaved.append(k_buf)
+                        kv_interleaved.append(v_buf)
+                    res = self._compiled_decode(
+                        ids,
+                        kv_cache_decode.cache_seqlens,
+                        kv_cache_decode.prev_embedding,
+                        None,
+                        kv_cache_decode.page_size,
+                        *kv_interleaved,
+                    )
+                    logits_step, next_prev = res[0], res[1]
+                    kv_cache_decode.k_cache_layers = list(res[2::2])
+                    kv_cache_decode.v_cache_layers = list(res[3::2])
+                kv_cache_decode.prev_embedding = next_prev
+                kv_cache_decode.advance(1)
+                logits = logits_step[:, -1, :]  # (B, vocab_size)
+            else:
+                logits = self.model.forward(ids, kv_cache=kv_cache_decode)[:, -1, :]  # (B, vocab_size)
 
     def generate_batch(self, tokens, num_samples=1, **kwargs):
         """
@@ -308,6 +491,12 @@ if __name__ == "__main__":
     # init compute
     device_type = autodetect_device_type()
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+    if device_type == "cuda":
+        synchronize = torch.cuda.synchronize
+    elif device_type == "tpu":
+        synchronize = torch.accelerator.synchronize
+    else:
+        synchronize = lambda: None
     # load the model and tokenizer
     model, tokenizer, meta = load_model("base", device, phase="eval")
     bos_token_id = tokenizer.get_bos_token_id()
@@ -317,7 +506,7 @@ if __name__ == "__main__":
     prompt_tokens = tokenizer.encode("The chemical formula of water is", prepend=bos_token_id)
     # generate the reference sequence using the model.generate() function
     generated_tokens = []
-    torch.cuda.synchronize()
+    synchronize()
     t0 = time.time()
     stream = model.generate(prompt_tokens, **kwargs)
     for token in stream:
@@ -325,15 +514,15 @@ if __name__ == "__main__":
         chunk = tokenizer.decode([token])
         print(chunk, end="", flush=True)
     print()
-    torch.cuda.synchronize()
+    synchronize()
     t1 = time.time()
     print(f"Reference time: {t1 - t0:.2f}s")
     reference_ids = generated_tokens
     # generate tokens with Engine
     generated_tokens = []
     engine = Engine(model, tokenizer)
-    stream = engine.generate(prompt_tokens, num_samples=1, **kwargs) # note: runs in fp32
-    torch.cuda.synchronize()
+    stream = engine.generate(prompt_tokens, num_samples=1, **kwargs)
+    synchronize()
     t0 = time.time()
     for token_column, token_masks in stream:
         token = token_column[0] # only print out the first row
@@ -341,7 +530,7 @@ if __name__ == "__main__":
         chunk = tokenizer.decode([token])
         print(chunk, end="", flush=True)
     print()
-    torch.cuda.synchronize()
+    synchronize()
     t1 = time.time()
     print(f"Engine time: {t1 - t0:.2f}s")
     # compare the two sequences
@@ -350,3 +539,4 @@ if __name__ == "__main__":
             print(f"Mismatch at {i}: {reference_ids[i]} != {generated_tokens[i]}")
             break
     print(f"Match: {reference_ids == generated_tokens}")
+    compute_cleanup()

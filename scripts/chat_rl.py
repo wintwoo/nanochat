@@ -22,7 +22,16 @@ import itertools
 import wandb
 import torch
 import torch.distributed as dist
-from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, DummyWandb, autodetect_device_type
+from nanochat.common import (
+    compute_init,
+    compute_cleanup,
+    print0,
+    get_base_dir,
+    DummyWandb,
+    autodetect_device_type,
+    is_ddp_initialized,
+    pad_length_to_bucket,
+)
 from nanochat.checkpoint_manager import save_checkpoint, load_model
 from nanochat.engine import Engine
 from tasks.gsm8k import GSM8K
@@ -33,7 +42,7 @@ parser = argparse.ArgumentParser(description="Reinforcement learning on GSM8K")
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
-parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+parser.add_argument("--device-type", type=str, default="", help="cuda|tpu|cpu|mps (empty = autodetect)")
 # Model loading
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
@@ -65,6 +74,12 @@ user_config = vars(args).copy()
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
+if device_type == "cuda":
+    synchronize = torch.cuda.synchronize
+elif device_type == "tpu":
+    synchronize = torch.accelerator.synchronize
+else:
+    synchronize = lambda: None
 
 # wandb logging init
 use_dummy_wandb = args.run == "dummy" or not master_process
@@ -72,7 +87,9 @@ wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-rl
 
 # Init model and tokenizer
 model, tokenizer, meta = load_model("sft", device, phase="eval", model_tag=args.model_tag, step=args.model_step)
-engine = Engine(model, tokenizer) # for sampling rollouts
+orig_model = model
+train_model = torch.compile(model, backend="tpu", dynamic=False) if device_type == "tpu" else model
+engine = Engine(orig_model, tokenizer) # for sampling rollouts
 
 # -----------------------------------------------------------------------------
 # Rollout / sampling generator loop that yields batches of examples for training
@@ -127,6 +144,10 @@ def get_batch():
 
         # Pad the sequences so that their lengths (in time) match
         max_length = max(len(seq) for seq in generated_token_sequences)
+        if device.type == "tpu":
+            # Bucket inputs_len = padded_length - 1 to power-of-2 buckets (128..2048)
+            # so inputs = ids[:, :-1] and targets = ids[:, 1:] align to static XLA/Splash shapes.
+            max_length = pad_length_to_bucket(max(max_length - 1, 2)) + 1
         padded_generated_token_sequences = [seq + [assistant_end] * (max_length - len(seq)) for seq in generated_token_sequences]
         padded_masks = [mask + [0] * (max_length - len(mask)) for mask in masks]
         # Stack up the sequences and masks into PyTorch tensors
@@ -261,7 +282,7 @@ for step in range(num_steps):
             rewards = rewards_all[b0:b1]
             advantages = advantages_all[b0:b1]
             # Calculate log probabilities. Note that the loss calculates NLL = -logp, so we negate
-            logp = -model(inputs, targets, loss_reduction='none').view_as(inputs) # (B, T)
+            logp = -train_model(inputs, targets, loss_reduction='none').view_as(inputs) # (B, T)
             # Calculate the PG objective. Note that ignore_index=-1 ensures that invalid tokens have loss 0.
             pg_obj = (logp * advantages.unsqueeze(-1)).sum()
             # normalize by the number of valid tokens, number of passes, and examples_per_rank
@@ -305,22 +326,26 @@ for step in range(num_steps):
     })
 
     # Master process saves the model once in a while. Skip first step. Save last step.
-    if master_process and ((step > 0 and step % args.save_every == 0) or step == num_steps - 1):
-        base_dir = get_base_dir()
-        depth = model.config.n_layer
-        output_dirname = args.model_tag if args.model_tag else f"d{depth}" # base the model tag on the depth of the base model
-        checkpoint_dir = os.path.join(base_dir, "chatrl_checkpoints", output_dirname)
-        model_config_kwargs = model.config.__dict__ # slightly naughty, abusing the simplicity of GPTConfig, TODO nicer
-        save_checkpoint(
-            checkpoint_dir,
-            step,
-            model.state_dict(),
-            None, # note: we don't bother to save the optimizer state
-            {
-                "model_config": model_config_kwargs,
-            }
-        )
-        print(f"✅ Saved model checkpoint to {checkpoint_dir}")
+    if (step > 0 and step % args.save_every == 0) or step == num_steps - 1:
+        synchronize()
+        if master_process:
+            base_dir = get_base_dir()
+            depth = orig_model.config.n_layer
+            output_dirname = args.model_tag if args.model_tag else f"d{depth}" # base the model tag on the depth of the base model
+            checkpoint_dir = os.path.join(base_dir, "chatrl_checkpoints", output_dirname)
+            model_config_kwargs = orig_model.config.__dict__ # slightly naughty, abusing the simplicity of GPTConfig, TODO nicer
+            save_checkpoint(
+                checkpoint_dir,
+                step,
+                orig_model.state_dict(),
+                None, # note: we don't bother to save the optimizer state
+                {
+                    "model_config": model_config_kwargs,
+                }
+            )
+            print(f"✅ Saved model checkpoint to {checkpoint_dir}")
+        if is_ddp_initialized():
+            dist.barrier()
 
 wandb_run.finish() # wandb run finish
 compute_cleanup()

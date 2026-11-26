@@ -4,8 +4,12 @@ Test Engine class. Example run:
 python -m pytest tests/test_engine.py -v
 """
 
+import pytest
 import torch
+from nanochat.common import _is_tpu_available, pad_length_to_bucket
+from nanochat.core_eval import stack_sequences
 from nanochat.engine import KVCache, Engine
+from nanochat.gpt import GPT, GPTConfig
 from dataclasses import dataclass
 
 
@@ -265,3 +269,92 @@ def test_different_seeds_introduce_variation_when_temperature_nonzero():
 
     # Sanity check: sampling actually introduces variation
     assert len(outputs) > 1, "All seeds produced the same output which is statistically highly improbable."
+
+
+def test_pad_length_to_bucket_and_stack_invariance():
+    """Verify power-of-2 bucketing boundaries and core_eval right-padding alignment."""
+    assert pad_length_to_bucket(1) == 128
+    assert pad_length_to_bucket(128) == 128
+    assert pad_length_to_bucket(129) == 256
+    assert pad_length_to_bucket(512) == 512
+    assert pad_length_to_bucket(1500) == 2048
+    assert pad_length_to_bucket(2049) == 4096
+    assert pad_length_to_bucket(300, max_len=400) == 400
+
+    # Causal GPT logits on prefix positions must be invariant to right-padding to a bucket
+    cfg = GPTConfig(sequence_len=256, vocab_size=262, n_layer=2, n_head=2, n_kv_head=2, n_embd=64, window_pattern="SSSL")
+    model = GPT(cfg)
+    model.init_weights()
+    model.eval()
+    seqs = [[261, 10, 20, 30, 40], [261, 11, 21, 31]]
+    x_raw = stack_sequences(seqs, pad_token_id=261)
+    x_pad = stack_sequences(seqs, pad_token_id=261, bucket_seq_len=128)
+    assert x_pad.shape == (2, 128)
+    with torch.no_grad():
+        logits_raw = model(x_raw)
+        logits_pad = model(x_pad)
+    for i, s in enumerate(seqs):
+        assert torch.allclose(logits_raw[i, :len(s)], logits_pad[i, :len(s)], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not _is_tpu_available(), reason="TPU required for TPU static/paged Engine tests")
+def test_engine_tpu_paged_and_static_match_naive_generate():
+    """Verify compiled TPU Engine decode (both paged=True and paged=False) matches naive GPT.generate."""
+    device = torch.device("tpu")
+    cfg = GPTConfig(
+        sequence_len=512,
+        vocab_size=262,
+        n_layer=4,
+        n_head=4,
+        n_kv_head=4,
+        n_embd=512,  # head_dim=128 so Pallas paged attention activates
+        window_pattern="SSSL",
+    )
+    torch.manual_seed(42)
+    with torch.device("meta"):
+        model = GPT(cfg)
+    model.to_empty(device=device)
+    model.init_weights()
+    model.eval()
+    tokenizer = ByteTokenizer()
+    prompt = [261, 72, 101, 108, 108, 111, 32, 84, 80, 85]
+
+    ref_tokens = list(model.generate(prompt, max_tokens=16, temperature=0.0))
+    stop_tokens = {tokenizer.get_bos_token_id(), tokenizer.encode_special("<|assistant_end|>")}
+
+    # Truncate ref_tokens at first terminal token (Engine stops on bos/assistant_end, model.generate does not)
+    expected_tokens = []
+    for tok in ref_tokens:
+        expected_tokens.append(tok)
+        if tok in stop_tokens:
+            break
+
+    # Also test a second prompt/seed that runs a full multi-step decode without early stop
+    for use_paged in (False, True):
+        engine = Engine(model, tokenizer, use_paged_attention=use_paged, compile_decode=True)
+        gen_tokens = [
+            col[0] for col, _ in engine.generate(prompt, num_samples=1, max_tokens=16, temperature=0.0)
+        ]
+        assert gen_tokens == expected_tokens, f"Mismatch for use_paged={use_paged}: {gen_tokens} != {expected_tokens}"
+
+    # Verify a full 16-step decode (using special token IDs outside the model's vocab so generation never stops early)
+    class NoStopTokenizer(ByteTokenizer):
+        def __init__(self):
+            super().__init__()
+            self._special_tokens = {k: 1000 + i for i, k in enumerate(self._special_tokens)}
+            self._bos = self._special_tokens["<|bos|>"]
+
+    no_stop_tok = NoStopTokenizer()
+    for use_paged in (False, True):
+        engine = Engine(model, no_stop_tok, use_paged_attention=use_paged, compile_decode=True)
+        gen_tokens = [
+            col[0] for col, _ in engine.generate(prompt, num_samples=1, max_tokens=16, temperature=0.0)
+        ]
+        assert len(gen_tokens) == 16
+        assert gen_tokens == ref_tokens, f"16-step mismatch for use_paged={use_paged}: {gen_tokens} != {ref_tokens}"
+
+    # Verify stochastic sampling seed fallback works on TPU without RuntimeError
+    engine = Engine(model, tokenizer, use_paged_attention=True, compile_decode=True)
+    r1, _ = engine.generate_batch(prompt, num_samples=2, max_tokens=6, temperature=1.0, seed=123)
+    r2, _ = engine.generate_batch(prompt, num_samples=2, max_tokens=6, temperature=1.0, seed=123)
+    assert r1 == r2, "Identical seeds must produce reproducible outputs on TPU"

@@ -17,14 +17,15 @@ import torch
 import pytest
 import nanochat.flash_attention as fa_module
 from nanochat.common import _is_tpu_available
-from nanochat.flash_attention import flash_attn, HAS_FA3
+from nanochat.flash_attention import flash_attn, HAS_FA3, HAS_SPLASH, HAS_PAGED_ATTN
 from nanochat.engine import KVCache
 
 
 def set_impl(impl):
-    """Set the implementation override ('fa3', 'sdpa', or None for auto) and re-resolve USE_FA3."""
+    """Set the implementation override ('fa3', 'splash', 'sdpa', or None for auto) and re-resolve flags."""
     fa_module._override_impl = impl
     fa_module.USE_FA3 = fa_module._resolve_use_fa3()
+    fa_module.USE_SPLASH = fa_module._resolve_use_splash()
 
 
 def run_both_impls(fn):
@@ -336,6 +337,168 @@ class TestSDPAOnly:
 
 
 # =============================================================================
+# TPU Splash Attention vs SDPA & Paged vs Static KV-cache tests
+# =============================================================================
+@pytest.mark.skipif(not HAS_SPLASH, reason="TPU Splash Attention required")
+class TestSplashVsSDPA:
+    """Compare TPU Pallas Splash Attention and PyTorch SDPA in bfloat16."""
+
+    DEVICE = "tpu"
+    DTYPE = torch.bfloat16
+
+    def _run_both(self, fn):
+        set_impl('splash')
+        out_splash = fn()
+        set_impl('sdpa')
+        out_sdpa = fn()
+        set_impl(None)
+        return out_splash, out_sdpa
+
+    def test_basic_causal(self):
+        B, T, H, D = 2, 256, 6, 128
+        torch.manual_seed(0)
+        q = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        v = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        y_splash, y_sdpa = self._run_both(lambda: flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0)))
+        assert_close(y_splash.float(), y_sdpa.float(), "splash_basic_causal", atol=2e-2, rtol=2e-2)
+
+    def test_full_context(self):
+        B, T, H, D = 2, 512, 6, 128
+        torch.manual_seed(1)
+        q = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        v = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        y_splash, y_sdpa = self._run_both(lambda: flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(-1, -1)))
+        assert_close(y_splash.float(), y_sdpa.float(), "splash_full_context", atol=2e-2, rtol=2e-2)
+
+    def test_sliding_window(self):
+        B, T, H, D = 2, 512, 6, 128
+        window = 128
+        torch.manual_seed(2)
+        q = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        v = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        y_splash, y_sdpa = self._run_both(lambda: flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(window, 0)))
+        assert_close(y_splash.float(), y_sdpa.float(), "splash_sliding_window", atol=2e-2, rtol=2e-2)
+
+    def test_gqa(self):
+        B, T, H, H_kv, D = 2, 256, 8, 2, 128
+        torch.manual_seed(3)
+        q = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k = torch.randn(B, T, H_kv, D, dtype=self.DTYPE).to(self.DEVICE)
+        v = torch.randn(B, T, H_kv, D, dtype=self.DTYPE).to(self.DEVICE)
+        y_splash, y_sdpa = self._run_both(lambda: flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0)))
+        assert_close(y_splash.float(), y_sdpa.float(), "splash_gqa", atol=2e-2, rtol=2e-2)
+
+    @pytest.mark.parametrize("window", [-1, 128])
+    def test_compiled_backward_gradients_match(self, window):
+        B, T, H, D = 2, 256, 6, 128
+        torch.manual_seed(4)
+        q_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        v_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        g_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        wsize = (window, 0) if window >= 0 else (-1, -1)
+
+        def run_compiled(impl):
+            set_impl(impl)
+            fn = torch.compile(
+                lambda q_, k_, v_: flash_attn.flash_attn_func(q_, k_, v_, causal=True, window_size=wsize),
+                backend="tpu",
+                dynamic=False,
+            )
+            q = q_data.clone().detach().requires_grad_(True)
+            k = k_data.clone().detach().requires_grad_(True)
+            v = v_data.clone().detach().requires_grad_(True)
+            y = fn(q, k, v)
+            y.backward(g_data)
+            torch.accelerator.synchronize()
+            return y.detach(), q.grad.detach(), k.grad.detach(), v.grad.detach()
+
+        y_sp, dq_sp, dk_sp, dv_sp = run_compiled('splash')
+        y_sd, dq_sd, dk_sd, dv_sd = run_compiled('sdpa')
+        set_impl(None)
+
+        assert_close(y_sp.float(), y_sd.float(), f"splash_bwd_y_w{window}", atol=2e-2, rtol=2e-2)
+        assert_close(dq_sp.float(), dq_sd.float(), f"splash_bwd_dq_w{window}", atol=5e-2, rtol=5e-2)
+        assert_close(dk_sp.float(), dk_sd.float(), f"splash_bwd_dk_w{window}", atol=5e-2, rtol=5e-2)
+        assert_close(dv_sp.float(), dv_sd.float(), f"splash_bwd_dv_w{window}", atol=5e-2, rtol=5e-2)
+
+    def test_small_shape_falls_back_cleanly(self):
+        set_impl('splash')
+        B, T, H, D = 2, 32, 4, 16
+        q = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        v = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0))
+        assert y.shape == (B, T, H, D)
+        assert not torch.isnan(y).any()
+        set_impl(None)
+
+
+@pytest.mark.skipif(not HAS_PAGED_ATTN, reason="TPU Pallas Paged Attention required")
+class TestTPUPagedVsStaticKVCache:
+    """Verify Pallas ragged_paged_attention KV-cache matches static masked SDPA on TPU."""
+
+    DEVICE = "tpu"
+    DTYPE = torch.bfloat16
+
+    @pytest.mark.parametrize("H,H_kv,window", [(6, 6, -1), (6, 6, 128), (8, 2, 128)])
+    def test_paged_matches_static_prefill_and_decode(self, H, H_kv, window):
+        B, T_max, D = 2, 512, 128
+        T_prefill = 160
+        wsize = (window, 0) if window >= 0 else (T_max, 0)
+        torch.manual_seed(10)
+
+        q_pre = torch.randn(B, T_prefill, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k_pre = torch.randn(B, T_prefill, H_kv, D, dtype=self.DTYPE).to(self.DEVICE)
+        v_pre = torch.randn(B, T_prefill, H_kv, D, dtype=self.DTYPE).to(self.DEVICE)
+        dec_steps = [
+            (
+                torch.randn(B, 1, H, D, dtype=self.DTYPE).to(self.DEVICE),
+                torch.randn(B, 1, H_kv, D, dtype=self.DTYPE).to(self.DEVICE),
+                torch.randn(B, 1, H_kv, D, dtype=self.DTYPE).to(self.DEVICE),
+            )
+            for _ in range(4)
+        ]
+
+        def run_mode(use_paged):
+            cache = KVCache(
+                batch_size=B, num_heads=H_kv, seq_len=T_max, head_dim=D,
+                num_layers=1, device=self.DEVICE, dtype=self.DTYPE,
+                use_paged_attention=use_paged,
+            )
+            assert cache.use_paged == use_paged
+            kc, vc = cache.get_layer_cache(0)
+            kvp, pi, ps = cache.get_layer_paged_cache(0)
+            outs = []
+            y0 = flash_attn.flash_attn_with_kvcache(
+                q_pre, kc, vc, k=k_pre, v=v_pre,
+                cache_seqlens=cache.cache_seqlens, causal=True, window_size=wsize,
+                kv_pages=kvp, page_indices=pi, page_size=ps,
+            )
+            cache.advance(T_prefill)
+            outs.append(y0)
+            for q_s, k_s, v_s in dec_steps:
+                ys = flash_attn.flash_attn_with_kvcache(
+                    q_s, kc, vc, k=k_s, v=v_s,
+                    cache_seqlens=cache.cache_seqlens, causal=True, window_size=wsize,
+                    kv_pages=kvp, page_indices=pi, page_size=ps,
+                )
+                cache.advance(1)
+                outs.append(ys)
+            assert cache.get_pos() == T_prefill + len(dec_steps)
+            torch.accelerator.synchronize()
+            return outs
+
+        outs_paged = run_mode(True)
+        outs_static = run_mode(False)
+        for idx, (yp, ys) in enumerate(zip(outs_paged, outs_static)):
+            assert_close(yp.float(), ys.float(), f"paged_vs_static_step{idx}_H{H}_Hkv{H_kv}_w{window}", atol=2e-2, rtol=2e-2)
+
+
+# =============================================================================
 # Override mechanism tests
 # =============================================================================
 class TestOverrideMechanism:
@@ -346,18 +509,31 @@ class TestOverrideMechanism:
         """Test that override='fa3' uses FA3."""
         set_impl('fa3')
         assert fa_module.USE_FA3 == True
+        assert fa_module.USE_SPLASH == False
+        set_impl(None)
+
+    @pytest.mark.skipif(not HAS_SPLASH, reason="TPU Splash Attention required")
+    def test_override_splash(self):
+        """Test that override='splash' uses TPU Splash Attention."""
+        set_impl('splash')
+        assert fa_module.USE_SPLASH == True
+        assert fa_module.USE_FA3 == False
         set_impl(None)
 
     def test_override_sdpa(self):
         """Test that override='sdpa' uses SDPA."""
         set_impl('sdpa')
         assert fa_module.USE_FA3 == False
+        assert fa_module.USE_SPLASH == False
         set_impl(None)
 
     def test_override_auto(self):
         """Test that override=None uses auto-detection."""
         set_impl(None)
         assert fa_module.USE_FA3 == HAS_FA3
+        if HAS_SPLASH:
+            from nanochat.common import COMPUTE_DTYPE
+            assert fa_module.USE_SPLASH == (COMPUTE_DTYPE == torch.bfloat16)
 
 
 if __name__ == "__main__":

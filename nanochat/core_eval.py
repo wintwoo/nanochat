@@ -11,6 +11,8 @@ from jinja2 import Template
 import torch
 import torch.distributed as dist
 
+from nanochat.common import pad_length_to_bucket
+
 # -----------------------------------------------------------------------------
 # Prompt rendering utilities
 
@@ -101,9 +103,11 @@ def find_common_length(token_sequences, direction='left'):
     return min_len
 
 
-def stack_sequences(tokens, pad_token_id):
-    """Stack up a list of token sequences, pad to longest on the right"""
+def stack_sequences(tokens, pad_token_id, bucket_seq_len=None):
+    """Stack up a list of token sequences, pad to longest (or bucket_seq_len) on the right."""
     bsz, seq_len = len(tokens), max(len(x) for x in tokens)
+    if bucket_seq_len is not None:
+        seq_len = max(seq_len, int(bucket_seq_len))
     input_ids = torch.full((bsz, seq_len), pad_token_id, dtype=torch.long)
     for i, x in enumerate(tokens):
         input_ids[i, :len(x)] = torch.tensor(x, dtype=torch.long)
@@ -214,7 +218,12 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
 
     # Stack up all the sequences into a batch
     pad_token_id = tokenizer.get_bos_token_id() # use BOS as pad token is ok
-    input_ids = stack_sequences(tokens, pad_token_id)
+    dev_type = device.type if isinstance(device, torch.device) else str(device)
+    bucket_seq_len = None
+    if dev_type.startswith("tpu"):
+        max_len = getattr(model, "max_seq_len", None)
+        bucket_seq_len = pad_length_to_bucket(max(len(x) for x in tokens), max_len=max_len)
+    input_ids = stack_sequences(tokens, pad_token_id, bucket_seq_len=bucket_seq_len)
     input_ids = input_ids.to(device)
 
     # Forward the model, get the autoregressive loss and argmax prediction at each token
@@ -248,15 +257,17 @@ def evaluate_task(model, tokenizer, data, device, task_meta):
     """
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
-    correct = torch.zeros(len(data), dtype=torch.float32, device=device)
+    correct_cpu = torch.zeros(len(data), dtype=torch.float32)
     # stride the examples to each rank
     for idx in range(rank, len(data), world_size):
         is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta)
-        correct[idx] = float(is_correct)
+        correct_cpu[idx] = float(is_correct)
     # sync results across all the processes if running distributed
     if world_size > 1:
+        correct = correct_cpu.to(device)
         dist.barrier()
         dist.all_reduce(correct, op=dist.ReduceOp.SUM)
-    # compute the mean
-    mean_correct = correct.mean().item()
+        mean_correct = correct.mean().item()
+    else:
+        mean_correct = correct_cpu.mean().item()
     return mean_correct

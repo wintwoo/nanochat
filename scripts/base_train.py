@@ -27,12 +27,12 @@ import torch.distributed as dist
 
 from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
-from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, get_tpu_device_name, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
+from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, get_tpu_device_name, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized, create_tpu_profiler
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
-from nanochat.flash_attention import HAS_FA3
+from nanochat.flash_attention import HAS_FA3, USE_FA3, USE_SPLASH
 from scripts.base_eval import evaluate_core
 print_banner()
 
@@ -108,10 +108,11 @@ use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
 
 # Flash Attention status
-from nanochat.flash_attention import USE_FA3
 using_fa3 = USE_FA3
 if using_fa3:
     print0("✓ Using Flash Attention 3: efficient, new and awesome.")
+elif USE_SPLASH and device_type == "tpu":
+    print0("✓ Using Pallas Splash Attention (torch.tpu.ops.splash_sdpa) on TPU.")
 else:
     print0("!" * 80)
     if HAS_FA3 and COMPUTE_DTYPE != torch.bfloat16:
@@ -516,13 +517,25 @@ while True:
 
     # -------------------------------------------------------------------------
     # single training step
+    # Optional steady-state TPU XProf capture (enabled via NANOCHAT_PROFILE_DIR)
+    _prof_dir = os.environ.get("NANOCHAT_PROFILE_DIR", "").strip()
+    _prof_start = int(os.environ.get("NANOCHAT_PROFILE_START_STEP", "-1"))
+    _prof_end = int(os.environ.get("NANOCHAT_PROFILE_END_STEP", "-1"))
+    if device_type == "tpu" and _prof_dir and step == _prof_start:
+        if is_ddp_initialized():
+            dist.barrier()
+        synchronize()
+        _active_tpu_prof = create_tpu_profiler(_prof_dir, worker_rank=f"rank{ddp_rank}")
+        _active_tpu_prof.__enter__()
+
     # evaluate the gradient
     synchronize()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
         loss = model(x, y)
         train_loss = loss.detach() # for logging
-        loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
+        if grad_accum_steps > 1:
+            loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
             scaler.scale(loss).backward()
         else:
@@ -554,6 +567,12 @@ while True:
     synchronize()
     t1 = time.time()
     dt = t1 - t0
+    if device_type == "tpu" and _prof_dir and step == _prof_end - 1 and "_active_tpu_prof" in locals() and _active_tpu_prof is not None:
+        _active_tpu_prof.__exit__(None, None, None)
+        _active_tpu_prof = None
+        if is_ddp_initialized():
+            dist.barrier()
+        print0(f"Saved TPU XProf trace to {_prof_dir}")
     # -------------------------------------------------------------------------
 
     # logging (CPU action only)

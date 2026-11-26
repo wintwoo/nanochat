@@ -1,8 +1,12 @@
 """
-Unified Flash Attention interface with automatic FA3/SDPA switching.
+Unified Flash Attention interface with automatic FA3 / TPU Splash / Pallas Paged / SDPA switching.
 
-Exports `flash_attn` module that matches the FA3 API exactly, but falls back
-to PyTorch SDPA on incompatible CUDA GPUs, MPS, and CPU.
+Exports `flash_attn` module that matches the FA3 API, automatically selecting:
+- Flash Attention 3 on compatible NVIDIA CUDA GPUs (Hopper/Ampere/Ada, bf16)
+- Pallas Splash Attention (`torch.tpu.ops.splash_sdpa`) on Cloud TPU for aligned training/prefill
+- Static-shape KV-cache decode (with feature-flagged Pallas `ragged_paged_attention`, default ON,
+  or static-shape masked SDPA fallback) on Cloud TPU
+- PyTorch SDPA fallback on other GPUs, MPS, and CPU
 
 Usage (drop-in replacement for FA3):
     from nanochat.flash_attention import flash_attn
@@ -13,12 +17,16 @@ Usage (drop-in replacement for FA3):
     # Inference (with KV cache)
     y = flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, k=k, v=v, ...)
 """
+import math
+import os
 import torch
 import torch.nn.functional as F
 
+from nanochat.common import _is_tpu_available
+
 
 # =============================================================================
-# Detection: Try to load FA3 on CUDA GPUs
+# Detection: Try to load FA3 on CUDA GPUs, Splash / Paged Attention on Cloud TPU
 # =============================================================================
 def _load_flash_attention_3():
     """Try to load Flash Attention 3."""
@@ -28,7 +36,6 @@ def _load_flash_attention_3():
         major, _ = torch.cuda.get_device_capability()
         # FA3 kernels are currently compiled for Hopper (sm90), Ada (sm89) and Ampere (sm80/sm86)
         # Blackwell (sm100) needs SDPA fallback until FA3 is recompiled or FA4 is released
-        import os
         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         from kernels import get_kernel, has_kernel
         # The varunneal kernel obtains better results for H100/Hopper
@@ -46,11 +53,50 @@ def _load_flash_attention_3():
         return None
 
 
+def _load_tpu_splash_sdpa():
+    """Try to load TorchTPU's built-in Pallas Splash Attention op."""
+    if not _is_tpu_available():
+        return None
+    try:
+        return torch.tpu.ops.splash_sdpa
+    except Exception:
+        return None
+
+
+def _check_tpu_paged_attention():
+    """Check whether JAX Pallas ragged_paged_attention + torch.tpu.pallas.jax_op are available."""
+    if not _is_tpu_available():
+        return False
+    try:
+        import jax  # noqa: F401
+        from jax.experimental.pallas.ops.tpu import ragged_paged_attention  # noqa: F401
+        return hasattr(torch.tpu, "pallas") and hasattr(torch.tpu.pallas, "jax_op")
+    except Exception:
+        return False
+
+
 _fa3 = _load_flash_attention_3()
 HAS_FA3 = _fa3 is not None
 
-# Override for testing: set to 'fa3', 'sdpa', or None (auto)
-_override_impl = None
+_splash_sdpa = _load_tpu_splash_sdpa()
+HAS_SPLASH = _splash_sdpa is not None
+
+HAS_PAGED_ATTN = _check_tpu_paged_attention()
+
+# Override for testing/benchmarking: set to 'fa3', 'splash', 'sdpa', or None (auto)
+_env_override = os.environ.get("NANOCHAT_ATTENTION_IMPL", "").strip().lower() or None
+_override_impl = _env_override if _env_override in ("fa3", "splash", "sdpa") else None
+
+
+def _optional_int_env(name: str, default: int | None = None) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    return int(raw) if raw else default
+
+
+# Tunable Splash Attention block sizes (None lets splash_sdpa pick the largest multiple of 128 <= 512)
+SPLASH_BLOCK_Q = _optional_int_env("NANOCHAT_SPLASH_BLOCK_Q")
+SPLASH_BLOCK_KV = _optional_int_env("NANOCHAT_SPLASH_BLOCK_KV")
+SPLASH_BLOCK_DKV = _optional_int_env("NANOCHAT_SPLASH_BLOCK_DKV")
 
 
 def _resolve_use_fa3():
@@ -58,7 +104,7 @@ def _resolve_use_fa3():
     if _override_impl == 'fa3':
         assert HAS_FA3, "Cannot override to FA3: not available on this hardware"
         return True
-    if _override_impl == 'sdpa':
+    if _override_impl in ('sdpa', 'splash'):
         return False
     if HAS_FA3:
         # FA3 Hopper kernels only support bf16 and fp8; fp16/fp32 must use SDPA fallback
@@ -68,12 +114,243 @@ def _resolve_use_fa3():
         return False
     return False
 
+
+def _resolve_use_splash():
+    """Decide whether to use TPU Pallas Splash Attention for training."""
+    if _override_impl == 'splash':
+        assert HAS_SPLASH, "Cannot override to splash: torch.tpu.ops.splash_sdpa not available"
+        return True
+    if _override_impl in ('sdpa', 'fa3'):
+        return False
+    if HAS_SPLASH:
+        from nanochat.common import COMPUTE_DTYPE
+        return COMPUTE_DTYPE == torch.bfloat16
+    return False
+
+
 USE_FA3 = _resolve_use_fa3()
+USE_SPLASH = _resolve_use_splash()
 
 
 # =============================================================================
-# SDPA helpers
+# TPU Pallas Ragged Paged Attention & Donated KV-Cache helpers
 # =============================================================================
+DEFAULT_PAGE_SIZE = 128
+_TPU_RPA_OP = None
+_TPU_RPA_UPDATE_OP = None
+_TPU_KV_UPDATE_OP = None
+
+
+def rpa_padded_kv_heads(num_kv_heads: int) -> int:
+    """Return smallest KV head count where 2 * num_kv_heads is XLA-tileable in bf16."""
+    if num_kv_heads in (1, 2, 4):
+        return num_kv_heads
+    return ((num_kv_heads + 7) // 8) * 8
+
+
+def _tpu_rpa_num_kv_pages_per_block(pages_per_seq: int, page_size: int, window: int, T_max: int) -> int:
+    """Choose KV pages per Pallas RPA block (4 pages = 512 tokens empirically optimal on v6e)."""
+    if 0 <= window < T_max:
+        win_pages = max(1, (window + page_size - 1) // page_size)
+        return min(pages_per_seq, min(4, win_pages))
+    return min(pages_per_seq, 4)
+
+
+def can_use_tpu_paged_attention(
+    head_dim: int,
+    seq_len: int,
+    dtype: torch.dtype,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> bool:
+    """Check whether Pallas ragged_paged_attention supports the given cache geometry."""
+    return (
+        HAS_PAGED_ATTN
+        and dtype == torch.bfloat16
+        and head_dim > 0
+        and head_dim % 128 == 0
+        and seq_len >= page_size
+        and seq_len % page_size == 0
+    )
+
+
+def warmup_tpu_paged_attention_op():
+    """Ensure TPU Pallas/JAX KV-cache custom ops are registered before torch.compile traces."""
+    if HAS_PAGED_ATTN:
+        _get_tpu_rpa_op()
+        _get_tpu_rpa_update_op()
+        _get_tpu_kv_update_op()
+
+
+def _get_tpu_rpa_op():
+    """Lazily register and return the torch.tpu.pallas.jax_op wrapper for JAX ragged_paged_attention."""
+    global _TPU_RPA_OP
+    if _TPU_RPA_OP is not None:
+        return _TPU_RPA_OP
+    import jax
+    from jax.experimental.pallas.ops.tpu import ragged_paged_attention as rpa_mod
+
+    @torch.tpu.pallas.jax_op("nanochat::ragged_paged_attention")
+    def _tpu_rpa(
+        q: jax.Array,
+        kv_pages: jax.Array,
+        kv_lens: jax.Array,
+        page_indices: jax.Array,
+        cu_q_lens: jax.Array,
+        num_seqs: jax.Array,
+        *,
+        sm_scale: float = 1.0,
+        sliding_window: int | None = None,
+        num_kv_pages_per_block: int = 4,
+        num_queries_per_block: int = 16,
+        vmem_limit_bytes: int = 64 * 1024 * 1024,
+    ) -> jax.Array:
+        return rpa_mod.ragged_paged_attention(
+            q,
+            kv_pages,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            num_seqs,
+            sm_scale=sm_scale,
+            sliding_window=sliding_window,
+            num_kv_pages_per_block=num_kv_pages_per_block,
+            num_queries_per_block=num_queries_per_block,
+            vmem_limit_bytes=vmem_limit_bytes,
+        )
+
+    _TPU_RPA_OP = _tpu_rpa
+    return _TPU_RPA_OP
+
+
+def _get_tpu_rpa_update_op():
+    """Lazily register buffer-donating fused KV-page update + Pallas ragged_paged_attention op."""
+    global _TPU_RPA_UPDATE_OP
+    if _TPU_RPA_UPDATE_OP is not None:
+        return _TPU_RPA_UPDATE_OP
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental.pallas.ops.tpu import ragged_paged_attention as rpa_mod
+
+    @torch.tpu.pallas.jax_op("nanochat::rpa_with_kv_update", donate_argnums=[1])
+    def _tpu_rpa_with_kv_update(
+        q: jax.Array,
+        kv_pages: jax.Array,
+        k_new: jax.Array,
+        v_new: jax.Array,
+        pos_idx: jax.Array,
+        kv_lens: jax.Array,
+        page_indices: jax.Array,
+        cu_q_lens: jax.Array,
+        num_seqs: jax.Array,
+        *,
+        sm_scale: float = 1.0,
+        sliding_window: int | None = None,
+        num_kv_pages_per_block: int = 4,
+        num_queries_per_block: int = 16,
+        vmem_limit_bytes: int = 64 * 1024 * 1024,
+    ) -> tuple[jax.Array, jax.Array]:
+        B_dim, T_new = k_new.shape[0], k_new.shape[1]
+        kv_flat = kv_pages.reshape(B_dim, -1, kv_pages.shape[2], kv_pages.shape[3])
+        kv_pair = jnp.stack([k_new, v_new], axis=-2).reshape(
+            B_dim, T_new, kv_pages.shape[2], kv_pages.shape[3]
+        )
+        kv_flat = jax.lax.dynamic_update_slice(kv_flat, kv_pair, (0, pos_idx[0], 0, 0))
+        kv_pages_out = kv_flat.reshape(kv_pages.shape)
+        out = rpa_mod.ragged_paged_attention(
+            q,
+            kv_pages_out,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            num_seqs,
+            sm_scale=sm_scale,
+            sliding_window=sliding_window,
+            num_kv_pages_per_block=num_kv_pages_per_block,
+            num_queries_per_block=num_queries_per_block,
+            vmem_limit_bytes=vmem_limit_bytes,
+        )
+        return out, kv_pages_out
+
+    _TPU_RPA_UPDATE_OP = _tpu_rpa_with_kv_update
+    return _TPU_RPA_UPDATE_OP
+
+
+def _get_tpu_kv_update_op():
+    """Lazily register buffer-donating in-place KV cache slice update op for static SDPA."""
+    global _TPU_KV_UPDATE_OP
+    if _TPU_KV_UPDATE_OP is not None:
+        return _TPU_KV_UPDATE_OP
+    import jax
+
+    @torch.tpu.pallas.jax_op("nanochat::kv_cache_update", donate_argnums=[0])
+    def _tpu_kv_cache_update(
+        cache: jax.Array,
+        new_kv: jax.Array,
+        pos_idx: jax.Array,
+    ) -> jax.Array:
+        return jax.lax.dynamic_update_slice(cache, new_kv, (0, pos_idx[0], 0, 0))
+
+    _TPU_KV_UPDATE_OP = _tpu_kv_cache_update
+    return _TPU_KV_UPDATE_OP
+
+
+# =============================================================================
+# Splash Attention & SDPA helpers
+# =============================================================================
+def _can_use_splash_for_tensors(q, k, v):
+    """Check runtime shape/dtype compatibility with torch.tpu.ops.splash_sdpa."""
+    if not USE_SPLASH or _splash_sdpa is None:
+        return False
+    if q.device.type != "tpu" or q.dtype != torch.bfloat16:
+        return False
+    Tq, Hq, D = q.size(1), q.size(2), q.size(3)
+    Tk, Hkv, Dk = k.size(1), k.size(2), k.size(3)
+    if Tq != Tk or D != Dk:
+        return False
+    if Tq < 128 or (Tq % 128) != 0:
+        return False
+    if D < 32 or (D % 8) != 0:
+        return False
+    if Hq % Hkv != 0:
+        return False
+    return True
+
+
+def _splash_attention(q, k, v, causal, window_size):
+    """
+    Run TorchTPU Pallas Splash Attention.
+    q, k, v are (B, T, H, D) format.
+    """
+    Tq = q.size(1)
+    window = window_size[0]
+    q_bhtd = q.transpose(1, 2).contiguous()
+    k_bhtd = k.transpose(1, 2).contiguous()
+    v_bhtd = v.transpose(1, 2).contiguous()
+    enable_gqa = q_bhtd.size(1) != k_bhtd.size(1)
+    local_window = window if (causal and window >= 0 and window < Tq) else None
+    kwargs = dict(
+        is_causal=causal,
+        local_window_size=local_window,
+        enable_gqa=enable_gqa,
+    )
+    # Empirically on Cloud TPU v6e (XProf verified), full-causal L layers with T >= 1024
+    # run 1.18x faster in forward and 1.21x faster in fused backward (with half the dQ
+    # reduction slabs) using 1024 blocks vs splash_sdpa's default 512, while sliding-window
+    # S layers keep default 512 blocks to preserve block-sparse skipping.
+    default_block = 1024 if (local_window is None and Tq >= 1024 and (Tq % 1024) == 0) else None
+    block_q = SPLASH_BLOCK_Q if SPLASH_BLOCK_Q is not None else default_block
+    block_kv = SPLASH_BLOCK_KV if SPLASH_BLOCK_KV is not None else default_block
+    block_dkv = SPLASH_BLOCK_DKV if SPLASH_BLOCK_DKV is not None else default_block
+    if block_q is not None:
+        kwargs["block_q"] = block_q
+    if block_kv is not None:
+        kwargs["block_kv"] = block_kv
+    if block_dkv is not None:
+        kwargs["block_dkv"] = block_dkv
+    y_bhtd = _splash_sdpa(q_bhtd, k_bhtd, v_bhtd, **kwargs)
+    return y_bhtd.transpose(1, 2)
+
+
 def _sdpa_attention(q, k, v, window_size, enable_gqa):
     """
     SDPA attention with sliding window support.
@@ -109,6 +386,211 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
 
     return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
 
+
+def _tpu_static_kvcache_sdpa(q, k_cache, v_cache, k, v, cache_seqlens, causal, window_size):
+    """
+    Static-shape TPU KV-cache update and masked SDPA without host-device syncs
+    or dynamic cache slicing.
+    q: (B, T_new, H, D), k_cache/v_cache: (B, T_max, H_kv, D)
+    """
+    B, T_new, H, D = q.shape
+    T_max = k_cache.size(1)
+    device = q.device
+    window = window_size[0]
+
+    # In-place static-shape KV cache update using device index tensor (no .item() sync)
+    if k is not None and v is not None:
+        pos_idx = cache_seqlens[:1].to(torch.long) + torch.arange(T_new, device=device, dtype=torch.long)
+        k_cache.index_copy_(1, pos_idx, k)
+        v_cache.index_copy_(1, pos_idx, v)
+
+    # Build static (B, 1, T_new, T_max) mask over the full static cache
+    col_idx = torch.arange(T_max, device=device, dtype=cache_seqlens.dtype).view(1, 1, 1, T_max)
+    if causal:
+        row_pos = cache_seqlens.view(B, 1, 1, 1) + torch.arange(T_new, device=device, dtype=cache_seqlens.dtype).view(1, 1, T_new, 1)
+        mask = col_idx <= row_pos
+        if window >= 0 and window < T_max:
+            mask = mask & ((row_pos - col_idx) <= window)
+    else:
+        end_pos = cache_seqlens.view(B, 1, 1, 1) + (T_new if (k is not None and v is not None) else 0)
+        mask = col_idx < end_pos
+
+    q_sdpa = q.transpose(1, 2)
+    k_sdpa = k_cache.transpose(1, 2)
+    v_sdpa = v_cache.transpose(1, 2)
+    enable_gqa = q_sdpa.size(1) != k_sdpa.size(1)
+    y_sdpa = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, attn_mask=mask, enable_gqa=enable_gqa)
+    return y_sdpa.transpose(1, 2)
+
+
+def _tpu_paged_kvcache_attention(
+    q, kv_pages, page_indices, page_size, k, v, cache_seqlens, window_size
+):
+    """
+    Static-shape TPU KV-cache update and Pallas ragged_paged_attention decode/prefill.
+    q: (B, T_new, H, D)
+    kv_pages: (B * pages_per_seq, page_size, 2 * H_kv_pad, D)
+    page_indices: (B, pages_per_seq) int32
+    """
+    B, T_new, H, D = q.shape
+    pages_per_seq = page_indices.size(1)
+    T_max = pages_per_seq * page_size
+    H_kv_pad = kv_pages.size(2) // 2
+    H_kv = k.size(2) if k is not None else min(H, H_kv_pad)
+    g = H // H_kv
+    H_pad = H_kv_pad * g
+    device = q.device
+    window = window_size[0]
+
+    # Update paged KV buffer in-place using static device indices (no .item() sync)
+    if k is not None and v is not None:
+        if H_kv_pad != H_kv:
+            k_p = F.pad(k, (0, 0, 0, H_kv_pad - H_kv))
+            v_p = F.pad(v, (0, 0, 0, H_kv_pad - H_kv))
+        else:
+            k_p, v_p = k, v
+        kv_flat = kv_pages.view(B, T_max, 2 * H_kv_pad, D)
+        pos_idx = cache_seqlens[:1].to(torch.long) + torch.arange(T_new, device=device, dtype=torch.long)
+        kv_pair = torch.stack([k_p, v_p], dim=-2).reshape(B, T_new, 2 * H_kv_pad, D)
+        kv_flat.index_copy_(1, pos_idx, kv_pair)
+        kv_lens = cache_seqlens + T_new
+    else:
+        kv_lens = cache_seqlens
+
+    q_p = F.pad(q, (0, 0, 0, H_pad - H)) if H_pad != H else q
+    cu_q_lens = torch.arange(0, (B + 1) * T_new, T_new, dtype=torch.int32, device=device)
+    num_seqs = torch.tensor([B], dtype=torch.int32, device=device)
+
+    # JAX ragged_paged_attention masks (q_pos - k_pos >= sliding_window), keeping
+    # strictly `sliding_window` tokens, whereas FA3/SDPA keep (window + 1) tokens.
+    sw = (window + 1) if (0 <= window < T_max) else None
+    nkvb = _tpu_rpa_num_kv_pages_per_block(pages_per_seq, page_size, window, T_max)
+    tpu_rpa = _get_tpu_rpa_op()
+    out = tpu_rpa(
+        q_p.reshape(B * T_new, H_pad, D),
+        kv_pages,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        num_seqs,
+        sm_scale=1.0 / math.sqrt(D),
+        sliding_window=sw,
+        num_kv_pages_per_block=nkvb,
+        num_queries_per_block=min(B * T_new, 16),
+        vmem_limit_bytes=64 * 1024 * 1024,
+    ).view(B, T_new, H_pad, D)
+    return out[:, :, :H, :] if H_pad != H else out
+
+
+def tpu_paged_kvcache_step(
+    q, kv_pages, page_indices, page_size, k, v, cache_seqlens, window_size
+):
+    """
+    Buffer-donating static-shape TPU KV-cache update + Pallas ragged_paged_attention.
+    Returns `(y, new_kv_pages)` with linear buffer ownership (zero full-cache copies
+    inside `torch.compile(..., backend="tpu", dynamic=False)`).
+    """
+    B, T_new, H, D = q.shape
+    pages_per_seq = page_indices.size(1)
+    T_max = pages_per_seq * page_size
+    H_kv_pad = kv_pages.size(2) // 2
+    H_kv = k.size(2) if k is not None else min(H, H_kv_pad)
+    g = H // H_kv
+    H_pad = H_kv_pad * g
+    device = q.device
+    window = window_size[0]
+
+    q_p = F.pad(q, (0, 0, 0, H_pad - H)) if H_pad != H else q
+    cu_q_lens = torch.arange(0, (B + 1) * T_new, T_new, dtype=torch.int32, device=device)
+    num_seqs = torch.tensor([B], dtype=torch.int32, device=device)
+    sw = (window + 1) if (0 <= window < T_max) else None
+    nkvb = _tpu_rpa_num_kv_pages_per_block(pages_per_seq, page_size, window, T_max)
+
+    if k is not None and v is not None:
+        if H_kv_pad != H_kv:
+            k_p = F.pad(k, (0, 0, 0, H_kv_pad - H_kv))
+            v_p = F.pad(v, (0, 0, 0, H_kv_pad - H_kv))
+        else:
+            k_p, v_p = k, v
+        rpa_update = _get_tpu_rpa_update_op()
+        out, new_kv_pages = rpa_update(
+            q_p.reshape(B * T_new, H_pad, D),
+            kv_pages,
+            k_p,
+            v_p,
+            cache_seqlens[:1],
+            cache_seqlens + T_new,
+            page_indices,
+            cu_q_lens,
+            num_seqs,
+            sm_scale=1.0 / math.sqrt(D),
+            sliding_window=sw,
+            num_kv_pages_per_block=nkvb,
+            num_queries_per_block=min(B * T_new, 16),
+            vmem_limit_bytes=64 * 1024 * 1024,
+        )
+    else:
+        tpu_rpa = _get_tpu_rpa_op()
+        out = tpu_rpa(
+            q_p.reshape(B * T_new, H_pad, D),
+            kv_pages,
+            cache_seqlens,
+            page_indices,
+            cu_q_lens,
+            num_seqs,
+            sm_scale=1.0 / math.sqrt(D),
+            sliding_window=sw,
+            num_kv_pages_per_block=nkvb,
+            num_queries_per_block=min(B * T_new, 16),
+            vmem_limit_bytes=64 * 1024 * 1024,
+        )
+        new_kv_pages = kv_pages
+
+    out = out.view(B, T_new, H_pad, D)
+    return (out[:, :, :H, :] if H_pad != H else out), new_kv_pages
+
+
+def tpu_static_kvcache_step(q, k_cache, v_cache, k, v, cache_seqlens, causal, window_size):
+    """
+    Buffer-donating static-shape TPU KV-cache update + masked SDPA.
+    Returns `(y, new_k_cache, new_v_cache)` with linear buffer ownership.
+    """
+    B, T_new, H, D = q.shape
+    T_max = k_cache.size(1)
+    device = q.device
+    window = window_size[0]
+
+    if k is not None and v is not None:
+        if HAS_PAGED_ATTN:
+            kv_update = _get_tpu_kv_update_op()
+            new_k_cache = kv_update(k_cache, k, cache_seqlens[:1])
+            new_v_cache = kv_update(v_cache, v, cache_seqlens[:1])
+        else:
+            pos_idx = cache_seqlens[:1].to(torch.long) + torch.arange(T_new, device=device, dtype=torch.long)
+            k_cache.index_copy_(1, pos_idx, k)
+            v_cache.index_copy_(1, pos_idx, v)
+            new_k_cache, new_v_cache = k_cache, v_cache
+    else:
+        new_k_cache, new_v_cache = k_cache, v_cache
+
+    col_idx = torch.arange(T_max, device=device, dtype=cache_seqlens.dtype).view(1, 1, 1, T_max)
+    if causal:
+        row_pos = cache_seqlens.view(B, 1, 1, 1) + torch.arange(T_new, device=device, dtype=cache_seqlens.dtype).view(1, 1, T_new, 1)
+        mask = col_idx <= row_pos
+        if window >= 0 and window < T_max:
+            mask = mask & ((row_pos - col_idx) <= window)
+    else:
+        end_pos = cache_seqlens.view(B, 1, 1, 1) + (T_new if (k is not None and v is not None) else 0)
+        mask = col_idx < end_pos
+
+    q_sdpa = q.transpose(1, 2)
+    k_sdpa = new_k_cache.transpose(1, 2)
+    v_sdpa = new_v_cache.transpose(1, 2)
+    enable_gqa = q_sdpa.size(1) != k_sdpa.size(1)
+    y_sdpa = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, attn_mask=mask, enable_gqa=enable_gqa)
+    return y_sdpa.transpose(1, 2), new_k_cache, new_v_cache
+
+
 # =============================================================================
 # Public API: Same interface as FA3
 # =============================================================================
@@ -127,6 +609,9 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     if USE_FA3:
         return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
 
+    if _can_use_splash_for_tensors(q, k, v):
+        return _splash_attention(q, k, v, causal=causal, window_size=window_size)
+
     # SDPA fallback: transpose (B, T, H, D) -> (B, H, T, D)
     q = q.transpose(1, 2)
     k = k.transpose(1, 2)
@@ -137,11 +622,12 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
 
 
 def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
-                            causal=False, window_size=(-1, -1)):
+                            causal=False, window_size=(-1, -1), *,
+                            kv_pages=None, page_indices=None, page_size=DEFAULT_PAGE_SIZE):
     """
     Flash Attention with KV cache for inference.
 
-    FA3 updates k_cache/v_cache in-place. Our SDPA fallback does the same.
+    FA3 updates k_cache/v_cache in-place. Our TPU and SDPA fallbacks do the same.
 
     Args:
         q: Queries, shape (B, T_new, H, D)
@@ -150,6 +636,7 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
         cache_seqlens: Current position in cache, shape (B,) int32
         causal: Whether to use causal masking
         window_size: (left, right) sliding window. -1 means unlimited.
+        kv_pages, page_indices, page_size: Optional TPU paged KV-cache tensors.
 
     Returns:
         Output tensor of shape (B, T_new, H, D)
@@ -160,7 +647,16 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
             causal=causal, window_size=window_size
         )
 
-    # SDPA fallback: manually manage KV cache
+    if q.device.type == "tpu":
+        if kv_pages is not None and page_indices is not None and HAS_PAGED_ATTN and causal:
+            return _tpu_paged_kvcache_attention(
+                q, kv_pages, page_indices, page_size, k, v, cache_seqlens, window_size
+            )
+        return _tpu_static_kvcache_sdpa(
+            q, k_cache, v_cache, k, v, cache_seqlens, causal, window_size
+        )
+
+    # SDPA fallback (CPU / non-FA3 CUDA / MPS): manually manage KV cache
     B, T_new, H, D = q.shape
     pos = cache_seqlens[0].item()  # assume uniform position across batch
 

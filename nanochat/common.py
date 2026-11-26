@@ -63,6 +63,63 @@ def get_tpu_device_name() -> str:
             pass
     return os.environ.get("TPU_ACCELERATOR_TYPE", "TPU v6e")
 
+def get_tpu_hbm_bytes(device_name: str | None = None) -> int:
+    """Return per-device HBM capacity in bytes for Cloud TPU."""
+    if hasattr(torch, "tpu") and hasattr(torch.tpu, "get_device_properties"):
+        try:
+            props = torch.tpu.get_device_properties()
+            hbm = getattr(props, "hbm_bytes_per_device", None) or getattr(props, "total_memory", None)
+            if hbm:
+                return int(hbm)
+        except Exception:
+            pass
+    name = (device_name or get_tpu_device_name()).lower()
+    if "v6e" in name or "trillium" in name:
+        return 32 * (1024 ** 3)
+    if "7x" in name or "ironwood" in name:
+        return 96 * (1024 ** 3)
+    return 32 * (1024 ** 3)
+
+def tpu_paged_attention_enabled() -> bool:
+    """Feature flag controlling Pallas ragged_paged_attention KV-cache decode on TPU (default: on)."""
+    val = os.environ.get("NANOCHAT_TPU_PAGED_ATTENTION", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+def create_tpu_profiler(run_dir: str, worker_rank: str | None = None):
+    """Create a torch.profiler.profile context configured for Cloud TPU XProf XPlane capture."""
+    os.makedirs(run_dir, exist_ok=True)
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    if hasattr(torch.profiler.ProfilerActivity, "TPU"):
+        activities.append(torch.profiler.ProfilerActivity.TPU)
+    exp_cfg = None
+    if hasattr(torch, "tpu") and hasattr(torch.tpu, "profiler") and hasattr(torch.tpu.profiler, "TpuProfilerConfig"):
+        exp_cfg = torch.tpu.profiler.TpuProfilerConfig(
+            run_dir=run_dir,
+            worker_rank=worker_rank,
+        )
+    return torch.profiler.profile(
+        activities=activities,
+        experimental_config=exp_cfg,
+    )
+
+def pad_length_to_bucket(
+    length: int,
+    buckets: tuple[int, ...] = (128, 256, 512, 1024, 2048),
+    max_len: int | None = None,
+) -> int:
+    """Round a sequence length up to a fixed power-of-2 bucket to avoid OpenXLA recompilations."""
+    target = max(int(length), 2)
+    chosen = None
+    for b in buckets:
+        if target <= b:
+            chosen = b
+            break
+    if chosen is None:
+        chosen = 1 << (target - 1).bit_length()
+    if max_len is not None and length <= max_len:
+        chosen = min(chosen, max_len)
+    return chosen
+
 def _detect_compute_dtype():
     env = os.environ.get("NANOCHAT_DTYPE")
     if env is not None:
@@ -278,6 +335,10 @@ def compute_cleanup():
     if _is_tpu_available() and hasattr(torch, "accelerator"):
         torch.accelerator.synchronize()
     if is_ddp_initialized():
+        # Hold all ranks until rank 0 finishes post-loop host work (e.g. wandb_run.finish(),
+        # report/CSV writes) so no worker exits Python and tears down its libtpu session early,
+        # which otherwise triggers SLICE_FAILURE_CHIP_DRIVER_ERROR (SIGABRT) on surviving ranks.
+        dist.barrier()
         dist.destroy_process_group()
 
 class DummyWandb:

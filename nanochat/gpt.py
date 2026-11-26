@@ -23,7 +23,12 @@ from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
 from nanochat.optim import MuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
-from nanochat.flash_attention import flash_attn
+from nanochat.flash_attention import flash_attn, tpu_paged_kvcache_step, tpu_static_kvcache_step
+from nanochat.chunked_ce import (
+    chunked_linear_cross_entropy,
+    get_chunked_ce_size,
+    warmup_tpu_chunked_ce_ops,
+)
 
 @dataclass
 class GPTConfig:
@@ -103,20 +108,44 @@ class CausalSelfAttention(nn.Module):
         q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
         k = k * 1.2
 
-        # Flash Attention (FA3 or SDPA fallback)
+        # Flash Attention (FA3, TPU Splash / Pallas Paged / Static KV-Cache, or SDPA fallback)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
+        updated_cache = None
         if kv_cache is None:
             # Training: causal attention with optional sliding window
             y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+        elif isinstance(kv_cache, tuple):
+            # Pure-tensor buffer-donating decode path (used by GPT.forward_decode under torch.compile on TPU)
+            k_cache, v_cache, cache_seqlens, kv_pages, page_indices, page_size = kv_cache
+            if kv_pages is not None:
+                y, new_kv_pages = tpu_paged_kvcache_step(
+                    q, kv_pages, page_indices, page_size, k, v, cache_seqlens, window_size
+                )
+                updated_cache = (new_kv_pages,)
+            else:
+                y, new_k_cache, new_v_cache = tpu_static_kvcache_step(
+                    q, k_cache, v_cache, k, v, cache_seqlens, True, window_size
+                )
+                updated_cache = (new_k_cache, new_v_cache)
         else:
             # Inference: use flash_attn_with_kvcache which handles cache management
             k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
+            paged_kwargs = {}
+            if hasattr(kv_cache, "get_layer_paged_cache"):
+                kv_pages, page_indices, page_size = kv_cache.get_layer_paged_cache(self.layer_idx)
+                if kv_pages is not None:
+                    paged_kwargs = {
+                        "kv_pages": kv_pages,
+                        "page_indices": page_indices,
+                        "page_size": page_size,
+                    }
             y = flash_attn.flash_attn_with_kvcache(
                 q, k_cache, v_cache,
                 k=k, v=v,
                 cache_seqlens=kv_cache.cache_seqlens,
                 causal=True,
                 window_size=window_size,
+                **paged_kwargs,
             )
             # Advance position after last layer processes
             if self.layer_idx == kv_cache.n_layers - 1:
@@ -125,6 +154,8 @@ class CausalSelfAttention(nn.Module):
         # Re-assemble the heads and project back to residual stream
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
+        if updated_cache is not None:
+            return y, updated_cache
         return y
 
 
@@ -148,6 +179,11 @@ class Block(nn.Module):
         self.mlp = MLP(config)
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
+        if isinstance(kv_cache, tuple):
+            attn_out, updated_cache = self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
+            x = x + attn_out
+            x = x + self.mlp(norm(x))
+            return x, updated_cache
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
         x = x + self.mlp(norm(x))
         return x
@@ -175,6 +211,7 @@ class GPT(nn.Module):
             "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
+        warmup_tpu_chunked_ce_ops()
         # Per-layer learnable scalars (inspired by modded-nanogpt)
         # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
         # x0_lambdas: blends initial embedding back in at each layer (init 0.0 = disabled)
@@ -464,8 +501,14 @@ class GPT(nn.Module):
         assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
         assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
         # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
-        T0 = 0 if kv_cache is None else kv_cache.get_pos()
-        cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
+        if kv_cache is None:
+            cos_sin = self.cos[:, :T], self.sin[:, :T]
+        elif idx.device.type == "tpu" and T == 1:
+            pos_idx = kv_cache.cache_seqlens[:1].to(torch.long)
+            cos_sin = self.cos.index_select(1, pos_idx), self.sin.index_select(1, pos_idx)
+        else:
+            T0 = kv_cache.get_pos()
+            cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
 
         # Embed the tokens
         x = self.transformer.wte(idx) # embed current token
@@ -509,19 +552,97 @@ class GPT(nn.Module):
 
         # Forward the lm_head (compute logits)
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
-        logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
-        logits = logits[..., :self.config.vocab_size] # slice to remove padding
-        logits = logits.float() # switch to fp32 for logit softcap and loss computation
-        logits = softcap * torch.tanh(logits / softcap) # squash the logits
-
         if targets is not None:
-            # training: given the targets, compute and return the loss
-            # TODO experiment with chunked cross-entropy?
+            # training / loss eval: given the targets, compute and return the loss
+            chunk_size = get_chunked_ce_size(x.device.type)
+            if (
+                chunk_size > 0
+                and type(self.lm_head) is Linear
+                and self.lm_head.bias is None
+                and B * T > chunk_size
+                and loss_reduction in ("mean", "none")
+            ):
+                return chunked_linear_cross_entropy(
+                    x,
+                    self.lm_head.weight,
+                    targets,
+                    vocab_size=self.config.vocab_size,
+                    softcap=softcap,
+                    chunk_size=chunk_size,
+                    loss_reduction=loss_reduction,
+                )
+            logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
+            logits = logits[..., :self.config.vocab_size] # slice to remove padding
+            logits = logits.float() # switch to fp32 for logit softcap and loss computation
+            logits = softcap * torch.tanh(logits / softcap) # squash the logits
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
             return loss
         else:
             # inference: just return the logits directly
+            logits = self.lm_head(x)
+            logits = logits[..., :self.config.vocab_size]
+            logits = logits.float()
+            logits = softcap * torch.tanh(logits / softcap)
             return logits
+
+    def forward_decode(
+        self,
+        idx,
+        cache_seqlens,
+        prev_embedding,
+        page_indices,
+        page_size,
+        *kv_buffers,
+    ):
+        """
+        Pure-tensor single-token decode forward pass for static-shape torch.compile on TPU.
+        Accepts per-layer KV buffers (`n_layer` `kv_pages` tensors when `page_indices` is set,
+        or interleaved `(k_0, v_0, ..., k_{L-1}, v_{L-1})` tensors otherwise) and returns updated
+        buffers in matching order so XLA input-output aliasing donates every buffer with zero copies.
+        """
+        B, T = idx.size()
+        assert T == 1, f"forward_decode expects T=1, got T={T}"
+        pos_idx = cache_seqlens[:1].to(torch.long)
+        cos_sin = self.cos.index_select(1, pos_idx), self.sin.index_select(1, pos_idx)
+
+        x = self.transformer.wte(idx)
+        x = x.to(COMPUTE_DTYPE)
+        x = norm(x)
+        next_prev_embedding = x
+        if prev_embedding is not None:
+            gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
+            x = x + gate * prev_embedding
+
+        x0 = x
+        n_layer = self.config.n_layer
+        backout_layer = n_layer // 2
+        x_backout = None
+        use_paged = page_indices is not None
+        out_kv = []
+        for i, block in enumerate(self.transformer.h):
+            x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+            ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
+            if use_paged:
+                layer_cache = (None, None, cache_seqlens, kv_buffers[i], page_indices, page_size)
+                x, (new_kv_pages_i,) = block(x, ve, cos_sin, self.window_sizes[i], layer_cache)
+                out_kv.append(new_kv_pages_i)
+            else:
+                layer_cache = (kv_buffers[2 * i], kv_buffers[2 * i + 1], cache_seqlens, None, None, page_size)
+                x, (new_k_i, new_v_i) = block(x, ve, cos_sin, self.window_sizes[i], layer_cache)
+                out_kv.append(new_k_i)
+                out_kv.append(new_v_i)
+            if i == backout_layer:
+                x_backout = x
+        if x_backout is not None:
+            x = x - self.backout_lambda.to(x.dtype) * x_backout
+        x = norm(x)
+
+        softcap = 15
+        logits = self.lm_head(x)
+        logits = logits[..., :self.config.vocab_size]
+        logits = logits.float()
+        logits = softcap * torch.tanh(logits / softcap)
+        return (logits, next_prev_embedding, *out_kv)
 
     @torch.inference_mode()
     def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42):

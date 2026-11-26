@@ -219,5 +219,9 @@ def load_optimizer_state(source, device, rank, model_tag=None, step=None):
         log0(f"Optimizer checkpoint not found: {optimizer_path}")
         return None
     log0(f"Loading optimizer state from {optimizer_path}")
-    optimizer_data = torch.load(optimizer_path, map_location=device)
+    device_type = device.type if isinstance(device, torch.device) else str(device)
+    map_loc = "cpu" if device_type.startswith("tpu") else device
+    optimizer_data = torch.load(optimizer_path, map_location=map_loc)
+    if map_loc == "cpu" and device_type.startswith("tpu"):
+        optimizer_data = _to_device(optimizer_data, device)
     return optimizer_data

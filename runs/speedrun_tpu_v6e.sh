@@ -43,28 +43,34 @@ export TORCH_TPU_DEVICES_PER_HOST="${TORCH_TPU_DEVICES_PER_HOST:-$NPROC_PER_NODE
 # Disable PyTorch's on-disk AOTAutograd/Inductor caches (which don't key on TPU topology/XLA flags);
 # TorchDynamo's in-memory cache and TorchTPU's Tier-2 /dev/shm XLA cache remain active.
 export TORCH_COMPILE_FORCE_DISABLE_CACHES="${TORCH_COMPILE_FORCE_DISABLE_CACHES:-1}"
+# Enable Pallas ragged_paged_attention for TPU KV-cache decode (default ON; set to 0 for static masked SDPA)
+export NANOCHAT_TPU_PAGED_ATTENTION="${NANOCHAT_TPU_PAGED_ATTENTION:-1}"
 echo "Launching distributed TPU v6e training with NPROC_PER_NODE=${NPROC_PER_NODE} (TORCH_TPU_TOPOLOGY=${TORCH_TPU_TOPOLOGY:-unset})"
 
 # -----------------------------------------------------------------------------
 # Base model pretraining (native BF16 on TPU v6e-4; --fp8 disabled on v6e)
-# base_train.py automatically doubles grad_accum_steps for 4 chips to preserve total_batch_size.
+# d24 (1.384B params, vocab=32768) fits comfortably within 32 GiB HBM at device-batch-size=4
+# (device-batch-size=8 OOMs at compile time due to unchunked FP32 lm_head/CE logits).
+# SSSL sliding-window attention is accelerated by Pallas Splash Attention (torch.tpu.ops.splash_sdpa).
+# base_train.py automatically increases grad_accum_steps to preserve total_batch_size.
 torchrun --standalone --nproc_per_node="$NPROC_PER_NODE" -m scripts.base_train -- \
   --device-type=tpu \
   --depth=24 \
   --target-param-data-ratio=8 \
-  --device-batch-size=16 \
-  --window-pattern=L \
+  --device-batch-size=4 \
+  --window-pattern=SSSL \
   --run="$WANDB_RUN"
 
 # Evaluate base model
 torchrun --standalone --nproc_per_node="$NPROC_PER_NODE" -m scripts.base_eval -- \
   --device-type=tpu \
-  --device-batch-size=16
+  --device-batch-size=4
 
 # -----------------------------------------------------------------------------
 # Supervised fine-tuning (SFT) & evaluation
 torchrun --standalone --nproc_per_node="$NPROC_PER_NODE" -m scripts.chat_sft -- \
   --device-type=tpu \
+  --device-batch-size=4 \
   --run="$WANDB_RUN"
 
 torchrun --standalone --nproc_per_node="$NPROC_PER_NODE" -m scripts.chat_eval -- \
