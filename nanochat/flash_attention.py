@@ -93,10 +93,41 @@ def _optional_int_env(name: str, default: int | None = None) -> int | None:
     return int(raw) if raw else default
 
 
-# Tunable Splash Attention block sizes (None lets splash_sdpa pick the largest multiple of 128 <= 512)
+def _optional_bool_env(name: str, default: bool | None = None) -> bool | None:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value for {name}: {raw!r}")
+
+
+# Tunable Splash Attention block sizes & backward mode
+# Unprefixed NANOCHAT_SPLASH_* apply to all layers; NANOCHAT_SPLASH_S_* override sliding-window S layers.
 SPLASH_BLOCK_Q = _optional_int_env("NANOCHAT_SPLASH_BLOCK_Q")
 SPLASH_BLOCK_KV = _optional_int_env("NANOCHAT_SPLASH_BLOCK_KV")
+SPLASH_BLOCK_KV_COMPUTE = _optional_int_env("NANOCHAT_SPLASH_BLOCK_KV_COMPUTE")
 SPLASH_BLOCK_DKV = _optional_int_env("NANOCHAT_SPLASH_BLOCK_DKV")
+SPLASH_BLOCK_Q_DKV = _optional_int_env("NANOCHAT_SPLASH_BLOCK_Q_DKV")
+SPLASH_BLOCK_KV_DKV = _optional_int_env("NANOCHAT_SPLASH_BLOCK_KV_DKV")
+SPLASH_BLOCK_KV_DKV_COMPUTE = _optional_int_env("NANOCHAT_SPLASH_BLOCK_KV_DKV_COMPUTE")
+SPLASH_BLOCK_Q_DQ = _optional_int_env("NANOCHAT_SPLASH_BLOCK_Q_DQ")
+SPLASH_BLOCK_KV_DQ = _optional_int_env("NANOCHAT_SPLASH_BLOCK_KV_DQ")
+SPLASH_FUSED_BWD = _optional_bool_env("NANOCHAT_SPLASH_FUSED_BWD")
+SPLASH_VMAP_BWD = _optional_bool_env("NANOCHAT_SPLASH_VMAP_BWD")
+
+SPLASH_S_BLOCK_Q = _optional_int_env("NANOCHAT_SPLASH_S_BLOCK_Q")
+SPLASH_S_BLOCK_KV = _optional_int_env("NANOCHAT_SPLASH_S_BLOCK_KV")
+SPLASH_S_BLOCK_KV_COMPUTE = _optional_int_env("NANOCHAT_SPLASH_S_BLOCK_KV_COMPUTE")
+SPLASH_S_BLOCK_DKV = _optional_int_env("NANOCHAT_SPLASH_S_BLOCK_DKV")
+SPLASH_S_BLOCK_Q_DKV = _optional_int_env("NANOCHAT_SPLASH_S_BLOCK_Q_DKV")
+SPLASH_S_BLOCK_KV_DKV = _optional_int_env("NANOCHAT_SPLASH_S_BLOCK_KV_DKV")
+SPLASH_S_BLOCK_KV_DKV_COMPUTE = _optional_int_env("NANOCHAT_SPLASH_S_BLOCK_KV_DKV_COMPUTE")
+SPLASH_S_BLOCK_Q_DQ = _optional_int_env("NANOCHAT_SPLASH_S_BLOCK_Q_DQ")
+SPLASH_S_BLOCK_KV_DQ = _optional_int_env("NANOCHAT_SPLASH_S_BLOCK_KV_DQ")
+SPLASH_S_FUSED_BWD = _optional_bool_env("NANOCHAT_SPLASH_S_FUSED_BWD")
 
 
 def _resolve_use_fa3():
@@ -316,6 +347,14 @@ def _can_use_splash_for_tensors(q, k, v):
     return True
 
 
+def _resolve_splash_opt(is_local: bool, s_val, global_val, default_val=None):
+    if is_local and s_val is not None:
+        return s_val
+    if global_val is not None:
+        return global_val
+    return default_val
+
+
 def _splash_attention(q, k, v, causal, window_size):
     """
     Run TorchTPU Pallas Splash Attention.
@@ -328,25 +367,60 @@ def _splash_attention(q, k, v, causal, window_size):
     v_bhtd = v.transpose(1, 2).contiguous()
     enable_gqa = q_bhtd.size(1) != k_bhtd.size(1)
     local_window = window if (causal and window >= 0 and window < Tq) else None
+    is_local = local_window is not None
     kwargs = dict(
         is_causal=causal,
         local_window_size=local_window,
         enable_gqa=enable_gqa,
     )
-    # Empirically on Cloud TPU v6e (XProf verified), full-causal L layers with T >= 1024
-    # run 1.18x faster in forward and 1.21x faster in fused backward (with half the dQ
-    # reduction slabs) using 1024 blocks vs splash_sdpa's default 512, while sliding-window
-    # S layers keep default 512 blocks to preserve block-sparse skipping.
-    default_block = 1024 if (local_window is None and Tq >= 1024 and (Tq % 1024) == 0) else None
-    block_q = SPLASH_BLOCK_Q if SPLASH_BLOCK_Q is not None else default_block
-    block_kv = SPLASH_BLOCK_KV if SPLASH_BLOCK_KV is not None else default_block
-    block_dkv = SPLASH_BLOCK_DKV if SPLASH_BLOCK_DKV is not None else default_block
+    # Empirically on Cloud TPU v6e (XProf + 8-chip sweep verified):
+    # - Full-causal L layers with T >= 1024 run fastest with block=1024 (block_kv_compute=512,
+    #   use_fused_bwd_kernel=True), halving dQ HBM reduction slabs (2 vs. 4) vs. 512 blocks.
+    # - Sliding-window S layers with T >= 1024 keep default 512 blocks in forward and q_dkv
+    #   to preserve block-sparse skipping, while setting block_kv_dkv=1024 to halve fused
+    #   backward dQ HBM reduction slabs (2 vs. 4, saving ~1.27 ms/step on d12 bs=8 ga=2 SSSL).
+    t_aligned_1024 = Tq >= 1024 and (Tq % 1024) == 0
+    default_l_block = 1024 if (not is_local and t_aligned_1024) else None
+    default_kv_dkv = 1024 if t_aligned_1024 else None
+    block_q = _resolve_splash_opt(is_local, SPLASH_S_BLOCK_Q, SPLASH_BLOCK_Q, default_l_block)
+    block_kv = _resolve_splash_opt(is_local, SPLASH_S_BLOCK_KV, SPLASH_BLOCK_KV, default_l_block)
+    block_kv_compute = _resolve_splash_opt(is_local, SPLASH_S_BLOCK_KV_COMPUTE, SPLASH_BLOCK_KV_COMPUTE)
+    block_dkv = _resolve_splash_opt(is_local, SPLASH_S_BLOCK_DKV, SPLASH_BLOCK_DKV, default_l_block)
+    block_q_dkv = _resolve_splash_opt(is_local, SPLASH_S_BLOCK_Q_DKV, SPLASH_BLOCK_Q_DKV)
+    block_kv_dkv = _resolve_splash_opt(
+        is_local,
+        SPLASH_S_BLOCK_KV_DKV,
+        SPLASH_BLOCK_KV_DKV,
+        default_kv_dkv if block_dkv is None else None,
+    )
+    block_kv_dkv_compute = _resolve_splash_opt(is_local, SPLASH_S_BLOCK_KV_DKV_COMPUTE, SPLASH_BLOCK_KV_DKV_COMPUTE)
+    block_q_dq = _resolve_splash_opt(is_local, SPLASH_S_BLOCK_Q_DQ, SPLASH_BLOCK_Q_DQ)
+    block_kv_dq = _resolve_splash_opt(is_local, SPLASH_S_BLOCK_KV_DQ, SPLASH_BLOCK_KV_DQ)
+    use_fused_bwd = _resolve_splash_opt(is_local, SPLASH_S_FUSED_BWD, SPLASH_FUSED_BWD)
+
     if block_q is not None:
         kwargs["block_q"] = block_q
     if block_kv is not None:
         kwargs["block_kv"] = block_kv
+    if block_kv_compute is not None:
+        kwargs["block_kv_compute"] = block_kv_compute
     if block_dkv is not None:
         kwargs["block_dkv"] = block_dkv
+    if block_q_dkv is not None:
+        kwargs["block_q_dkv"] = block_q_dkv
+    if block_kv_dkv is not None:
+        kwargs["block_kv_dkv"] = block_kv_dkv
+    if block_kv_dkv_compute is not None:
+        kwargs["block_kv_dkv_compute"] = block_kv_dkv_compute
+    if block_q_dq is not None:
+        kwargs["block_q_dq"] = block_q_dq
+    if block_kv_dq is not None:
+        kwargs["block_kv_dq"] = block_kv_dq
+    if use_fused_bwd is not None:
+        kwargs["use_fused_bwd_kernel"] = use_fused_bwd
+    if SPLASH_VMAP_BWD is not None:
+        kwargs["use_vmap_bwd"] = SPLASH_VMAP_BWD
+
     y_bhtd = _splash_sdpa(q_bhtd, k_bhtd, v_bhtd, **kwargs)
     return y_bhtd.transpose(1, 2)
 

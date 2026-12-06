@@ -65,35 +65,49 @@ def test_distributed_adamw_matches_cpu_reference(rank, world_size, device):
 
     p_small_cpu = torch.nn.Parameter(_cpu_randn(ADAMW_SMALL_SHAPE, seed=101))
     p_large_cpu = torch.nn.Parameter(_cpu_randn(ADAMW_LARGE_SHAPE, seed=102))
+    p_ve_cpu = [torch.nn.Parameter(_cpu_randn(ADAMW_LARGE_SHAPE, seed=110 + i)) for i in range(4)]
 
     p_small_dev = torch.nn.Parameter(p_small_cpu.detach().clone().to(device))
     p_large_dev = torch.nn.Parameter(p_large_cpu.detach().clone().to(device))
+    p_ve_dev = [torch.nn.Parameter(p.detach().clone().to(device)) for p in p_ve_cpu]
 
     opt_dist = MuonAdamW([
         dict(kind="adamw", params=[p_small_dev], **hypers_small),
         dict(kind="adamw", params=[p_large_dev], **hypers_large),
+        dict(kind="adamw", params=p_ve_dev, **hypers_large),
     ])
     opt_ref = torch.optim.AdamW([
         dict(params=[p_small_cpu], **hypers_small),
         dict(params=[p_large_cpu], **hypers_large),
+        dict(params=p_ve_cpu, **hypers_large),
     ])
 
     for step in range(8):
         # Generate distinct gradients per rank; reference receives exact average across ranks
         small_grads = [_cpu_randn(ADAMW_SMALL_SHAPE, seed=1000 + step * 16 + r) for r in range(world_size)]
         large_grads = [_cpu_randn(ADAMW_LARGE_SHAPE, seed=2000 + step * 16 + r) for r in range(world_size)]
+        ve_grads = [
+            [_cpu_randn(ADAMW_LARGE_SHAPE, seed=3000 + i * 500 + step * 16 + r) for r in range(world_size)]
+            for i in range(4)
+        ]
 
         p_small_dev.grad = small_grads[rank].to(device)
         p_large_dev.grad = large_grads[rank].to(device)
+        for i in range(4):
+            p_ve_dev[i].grad = ve_grads[i][rank].to(device)
         opt_dist.step()
 
         p_small_cpu.grad = sum(small_grads) / world_size
         p_large_cpu.grad = sum(large_grads) / world_size
+        for i in range(4):
+            p_ve_cpu[i].grad = sum(ve_grads[i]) / world_size
         opt_ref.step()
 
-    _assert_all_ranks_equal([p_small_dev, p_large_dev], rank, world_size, device)
+    _assert_all_ranks_equal([p_small_dev, p_large_dev, *p_ve_dev], rank, world_size, device)
     torch.testing.assert_close(p_small_dev.detach().cpu(), p_small_cpu.detach(), rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(p_large_dev.detach().cpu(), p_large_cpu.detach(), rtol=1e-4, atol=1e-5)
+    for i in range(4):
+        torch.testing.assert_close(p_ve_dev[i].detach().cpu(), p_ve_cpu[i].detach(), rtol=1e-4, atol=1e-5)
     if rank == 0:
         print("PASS: test_distributed_adamw_matches_cpu_reference", flush=True)
 

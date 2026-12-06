@@ -75,6 +75,7 @@ parser.add_argument("--core-metric-every", type=int, default=2000, help="evaluat
 parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="examples per task for CORE metric")
 parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
+parser.add_argument("--log-every", type=int, default=1, help="sync device and log step metrics every N steps (1 = every step; >1 enables async step pipelining on TPU)")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
@@ -422,6 +423,37 @@ print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_l
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 
+# On TPU, fuse forward + loss scaling + backward (+ in-place grad accumulation when ga > 1)
+# into compiled single-partition XLA graphs to eliminate eager loss/ga divisions, eager per-param
+# AccumulateGrad add launches, and inter-module dispatch gaps.
+use_tpu_compiled_grad_accum = (
+    device_type == "tpu"
+    and scaler is None
+    and os.environ.get("NANOCHAT_TPU_COMPILED_GRAD_ACCUM", "1").strip().lower() not in ("0", "false", "no", "off")
+)
+if use_tpu_compiled_grad_accum:
+    _tpu_train_params = [p for p in orig_model.parameters() if p.requires_grad]
+    _tpu_inv_ga = 1.0 / grad_accum_steps
+
+    @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
+    def _tpu_micro_step_first(x_, y_):
+        loss_ = orig_model(x_, y_)
+        scaled_ = loss_ * _tpu_inv_ga if grad_accum_steps > 1 else loss_
+        grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
+        return loss_.detach(), grads_
+
+    if grad_accum_steps > 1:
+        @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
+        def _tpu_micro_step_accum(x_, y_, acc_grads_):
+            loss_ = orig_model(x_, y_)
+            scaled_ = loss_ * _tpu_inv_ga
+            grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
+            for a_, g_ in zip(acc_grads_, grads_):
+                a_.add_(g_)
+            return loss_.detach()
+    else:
+        _tpu_micro_step_accum = None
+
 # Go!
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
@@ -529,18 +561,36 @@ while True:
         _active_tpu_prof.__enter__()
 
     # evaluate the gradient
-    synchronize()
-    t0 = time.time()
-    for micro_step in range(grad_accum_steps):
-        loss = model(x, y)
-        train_loss = loss.detach() # for logging
-        if grad_accum_steps > 1:
-            loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
-        if scaler is not None:
-            scaler.scale(loss).backward()
-        else:
-            loss.backward()
-        x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
+    do_log = (args.log_every <= 1) or (step % args.log_every == 0) or (step == num_iterations - 1) or (step == 0)
+    if args.log_every <= 1:
+        synchronize()
+        t0 = time.time()
+    elif "_t_window" not in locals():
+        synchronize()
+        _t_window = time.time()
+        _steps_in_window = 0
+    if use_tpu_compiled_grad_accum:
+        acc_grads = None
+        for micro_step in range(grad_accum_steps):
+            if micro_step == 0:
+                train_loss, acc_grads = _tpu_micro_step_first(x, y)
+            else:
+                train_loss = _tpu_micro_step_accum(x, y, acc_grads)
+            x, y, dataloader_state_dict = next(train_loader)
+        for p, g in zip(_tpu_train_params, acc_grads):
+            p.grad = g
+        acc_grads = None
+    else:
+        for micro_step in range(grad_accum_steps):
+            loss = model(x, y)
+            train_loss = loss.detach() # for logging
+            if grad_accum_steps > 1:
+                loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
+            if scaler is not None:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
+            x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
     # step the optimizer
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
@@ -563,10 +613,22 @@ while True:
     else:
         optimizer.step()
     model.zero_grad(set_to_none=True)
-    train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
-    synchronize()
-    t1 = time.time()
-    dt = t1 - t0
+    if args.log_every <= 1:
+        train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
+        synchronize()
+        t1 = time.time()
+        dt = t1 - t0
+    else:
+        _steps_in_window += 1
+        if do_log:
+            train_loss_f = train_loss.item()
+            synchronize()
+            t1 = time.time()
+            dt = (t1 - _t_window) / _steps_in_window
+            _t_window = t1
+            _steps_in_window = 0
+        else:
+            dt = None
     if device_type == "tpu" and _prof_dir and step == _prof_end - 1 and "_active_tpu_prof" in locals() and _active_tpu_prof is not None:
         _active_tpu_prof.__exit__(None, None, None)
         _active_tpu_prof = None
@@ -576,39 +638,41 @@ while True:
     # -------------------------------------------------------------------------
 
     # logging (CPU action only)
-    ema_beta = 0.9 # EMA decay factor for some smoothing just for nicer logging
-    smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f # EMA the training loss
-    debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
-    pct_done = 100 * step / num_iterations
-    tok_per_sec = int(total_batch_size / dt)
-    flops_per_sec = num_flops_per_token * total_batch_size / dt
-    mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
-    if step > 10:
-        total_training_time += dt # only count the time after the first 10 steps
-    # Calculate ETA based on average time per step (excluding first 10 steps)
-    steps_done = step - 10
-    if steps_done > 0:
-        avg_time_per_step = total_training_time / steps_done
-        remaining_steps = num_iterations - step
-        eta_seconds = remaining_steps * avg_time_per_step
-        eta_str = f" | eta: {eta_seconds/60:.1f}m"
-    else:
-        eta_str = ""
-    epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
-    print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
-    if step % 100 == 0:
-        log_data = {
-            "step": step,
-            "total_training_flops": flops_so_far,
-            "total_training_time": total_training_time,
-            "train/loss": debiased_smooth_loss,
-            "train/lrm": lrm,
-            "train/dt": dt,
-            "train/tok_per_sec": tok_per_sec,
-            "train/mfu": mfu,
-            "train/epoch": epoch,
-        }
-        wandb_run.log(log_data)
+    if do_log:
+        ema_beta = 0.9 # EMA decay factor for some smoothing just for nicer logging
+        _ema_count = locals().get("_ema_count", 0) + 1
+        smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f # EMA the training loss
+        debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**_ema_count) # debias the EMA
+        pct_done = 100 * step / num_iterations
+        tok_per_sec = int(total_batch_size / dt)
+        flops_per_sec = num_flops_per_token * total_batch_size / dt
+        mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
+        if step > 10:
+            total_training_time += dt * (1 if args.log_every <= 1 else args.log_every)
+        # Calculate ETA based on average time per step (excluding first 10 steps)
+        steps_done = step - 10
+        if steps_done > 0:
+            avg_time_per_step = total_training_time / steps_done
+            remaining_steps = num_iterations - step
+            eta_seconds = remaining_steps * avg_time_per_step
+            eta_str = f" | eta: {eta_seconds/60:.1f}m"
+        else:
+            eta_str = ""
+        epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
+        print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
+        if step % 100 == 0:
+            log_data = {
+                "step": step,
+                "total_training_flops": flops_so_far,
+                "total_training_time": total_training_time,
+                "train/loss": debiased_smooth_loss,
+                "train/lrm": lrm,
+                "train/dt": dt,
+                "train/tok_per_sec": tok_per_sec,
+                "train/mfu": mfu,
+                "train/epoch": epoch,
+            }
+            wandb_run.log(log_data)
 
     # state update
     first_step_of_run = (step == 0) or (resuming and step == args.resume_from_step)

@@ -425,6 +425,41 @@ class TestSplashVsSDPA:
         assert_close(dk_sp.float(), dk_sd.float(), f"splash_bwd_dk_w{window}", atol=5e-2, rtol=5e-2)
         assert_close(dv_sp.float(), dv_sd.float(), f"splash_bwd_dv_w{window}", atol=5e-2, rtol=5e-2)
 
+    @pytest.mark.parametrize("window", [512, 1024])
+    def test_compiled_backward_hybrid_s_layer_2048(self, window):
+        """Verify S-layer sliding window (T=2048 -> fwd=512, q_dkv=512, kv_dkv=1024) matches SDPA."""
+        B, T, H, D = 1, 2048, 6, 128
+        torch.manual_seed(5)
+        q_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        v_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        g_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        wsize = (window, 0)
+
+        def run_compiled(impl):
+            set_impl(impl)
+            fn = torch.compile(
+                lambda q_, k_, v_: flash_attn.flash_attn_func(q_, k_, v_, causal=True, window_size=wsize),
+                backend="tpu",
+                dynamic=False,
+            )
+            q = q_data.clone().detach().requires_grad_(True)
+            k = k_data.clone().detach().requires_grad_(True)
+            v = v_data.clone().detach().requires_grad_(True)
+            y = fn(q, k, v)
+            y.backward(g_data)
+            torch.accelerator.synchronize()
+            return y.detach(), q.grad.detach(), k.grad.detach(), v.grad.detach()
+
+        y_sp, dq_sp, dk_sp, dv_sp = run_compiled('splash')
+        y_sd, dq_sd, dk_sd, dv_sd = run_compiled('sdpa')
+        set_impl(None)
+
+        assert_close(y_sp.float(), y_sd.float(), f"splash_bwd_y_w{window}", atol=2e-2, rtol=2e-2)
+        assert_close(dq_sp.float(), dq_sd.float(), f"splash_bwd_dq_w{window}", atol=5e-2, rtol=5e-2)
+        assert_close(dk_sp.float(), dk_sd.float(), f"splash_bwd_dk_w{window}", atol=5e-2, rtol=5e-2)
+        assert_close(dv_sp.float(), dv_sd.float(), f"splash_bwd_dv_w{window}", atol=5e-2, rtol=5e-2)
+
     def test_small_shape_falls_back_cleanly(self):
         set_impl('splash')
         B, T, H, D = 2, 32, 4, 16
