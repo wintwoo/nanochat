@@ -9,12 +9,21 @@ Adapted from: https://github.com/KellerJordan/modded-nanogpt
 Further contributions from @karpathy and @chrisjmccormick.
 """
 
+import os
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 from torch import Tensor
 from nanochat.common import COMPUTE_DTYPE, _is_tpu_available
 
 _COMPILE_BACKEND = "tpu" if _is_tpu_available() else "inductor"
+
+
+def _spmd_safe_decorator(fn):
+    """Wrap fn with torch.tpu.distributed.spmd_safe when available on TPU."""
+    if _is_tpu_available() and hasattr(torch, "tpu") and hasattr(torch.tpu, "distributed") and hasattr(torch.tpu.distributed, "spmd_safe"):
+        return torch.tpu.distributed.spmd_safe(fn)
+    return fn
 
 # -----------------------------------------------------------------------------
 """
@@ -22,18 +31,18 @@ Good old AdamW optimizer, fused kernel.
 https://arxiv.org/abs/1711.05101
 """
 
-@torch.compile(backend=_COMPILE_BACKEND, dynamic=False, fullgraph=True)
-def adamw_step_fused(
+def _adamw_step_impl(
     p: Tensor,              # (32768, 768) or (K, rank_size, 768) - parameter tensor
     grad: Tensor,           # same shape as p - gradient
     exp_avg: Tensor,        # same shape as p - first moment
     exp_avg_sq: Tensor,     # same shape as p - second moment
     hparams_t: Tensor,      # (6,) float32 - [step, lr, beta1, beta2, eps, wd]
-) -> None:
+    write_back_p: bool = True,
+) -> Tensor:
     """
-    Fused AdamW step: weight_decay -> momentum_update -> bias_correction -> param_update
-    All in one compiled graph to eliminate Python overhead between ops.
-    The packed 1-D hparams tensor avoids recompilation and eliminates per-scalar .fill_() launches.
+    Fused AdamW step: weight_decay -> momentum_update -> bias_correction -> param_update.
+    Mutates exp_avg and exp_avg_sq in place; mutates p in place when write_back_p=True
+    and returns the updated parameter tensor (in p.dtype).
     """
     step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t = hparams_t.unbind(0)
     # Some params (wte, value_embeds) are stored in bf16, so do the math in fp32 and
@@ -56,9 +65,28 @@ def adamw_step_fused(
     step_size = lr_t / bias1
     p32.add_(exp_avg32 / denom, alpha=-step_size)
     # Write back (no-ops in the common case where everything is already fp32)
-    p.copy_(p32)
     exp_avg.copy_(exp_avg32)
     exp_avg_sq.copy_(exp_avg_sq32)
+    if write_back_p:
+        p.copy_(p32)
+        return p
+    return p32.to(p.dtype)
+
+
+@torch.compile(backend=_COMPILE_BACKEND, dynamic=False, fullgraph=True)
+def adamw_step_fused(
+    p: Tensor,              # (32768, 768) or (K, rank_size, 768) - parameter tensor
+    grad: Tensor,           # same shape as p - gradient
+    exp_avg: Tensor,        # same shape as p - first moment
+    exp_avg_sq: Tensor,     # same shape as p - second moment
+    hparams_t: Tensor,      # (6,) float32 - [step, lr, beta1, beta2, eps, wd]
+) -> None:
+    """
+    Fused AdamW step: weight_decay -> momentum_update -> bias_correction -> param_update
+    All in one compiled graph to eliminate Python overhead between ops.
+    The packed 1-D hparams tensor avoids recompilation and eliminates per-scalar .fill_() launches.
+    """
+    _adamw_step_impl(p, grad, exp_avg, exp_avg_sq, hparams_t, write_back_p=True)
 
 # -----------------------------------------------------------------------------
 """
@@ -106,8 +134,7 @@ polar_express_coeffs = [
 ]
 
 
-@torch.compile(backend=_COMPILE_BACKEND, dynamic=False, fullgraph=True)
-def muon_step_fused(
+def _muon_step_impl(
     stacked_grads: Tensor,          # (12, 768, 3072) - stacked gradients
     stacked_params: Tensor,         # (12, 768, 3072) - stacked parameters
     momentum_buffer: Tensor,        # (12, 768, 3072) - first moment buffer
@@ -115,11 +142,11 @@ def muon_step_fused(
     hparams_t: Tensor,              # (4,) float32 - [momentum, lr, wd, beta2]
     ns_steps: int,                  # 5 - number of Newton-Schulz/Polar Express iterations
     red_dim: int,                   # -1 or -2 - reduction dimension for variance
-) -> None:
+) -> Tensor:
     """
-    Fused Muon step: momentum -> polar_express -> variance_reduction -> cautious_update
-    All in one compiled graph to eliminate Python overhead between ops.
-    The packed 1-D hparams tensor avoids recompilation and eliminates per-scalar .fill_() launches.
+    Fused Muon step: momentum -> polar_express -> variance_reduction -> cautious_update.
+    Mutates momentum_buffer, second_momentum_buffer, and stacked_params in place,
+    and returns stacked_params.
     """
     momentum_t, lr_t, wd_t, beta2_t = hparams_t.unbind(0)
 
@@ -174,6 +201,25 @@ def muon_step_fused(
     wd = wd_t.to(g.dtype)
     mask = (g * stacked_params) >= 0
     stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
+    return stacked_params
+
+
+@torch.compile(backend=_COMPILE_BACKEND, dynamic=False, fullgraph=True)
+def muon_step_fused(
+    stacked_grads: Tensor,          # (12, 768, 3072) - stacked gradients
+    stacked_params: Tensor,         # (12, 768, 3072) - stacked parameters
+    momentum_buffer: Tensor,        # (12, 768, 3072) - first moment buffer
+    second_momentum_buffer: Tensor, # (12, 768, 1) or (12, 1, 3072) - factored second moment
+    hparams_t: Tensor,              # (4,) float32 - [momentum, lr, wd, beta2]
+    ns_steps: int,                  # 5 - number of Newton-Schulz/Polar Express iterations
+    red_dim: int,                   # -1 or -2 - reduction dimension for variance
+) -> None:
+    """
+    Fused Muon step: momentum -> polar_express -> variance_reduction -> cautious_update
+    All in one compiled graph to eliminate Python overhead between ops.
+    The packed 1-D hparams tensor avoids recompilation and eliminates per-scalar .fill_() launches.
+    """
+    _muon_step_impl(stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer, hparams_t, ns_steps, red_dim)
 
 # -----------------------------------------------------------------------------
 
@@ -256,11 +302,288 @@ class MuonAdamW(torch.optim.Optimizer):
     def __init__(self, param_groups: list[dict]):
         super().__init__(param_groups, defaults={})
         first_param = next((p for g in param_groups for p in g.get("params", [])), None)
-        self._scalar_device = first_param.device if (first_param is not None and first_param.device.type == "tpu") else "cpu"
+        self._is_tpu = first_param is not None and first_param.device.type == "tpu"
+        self._scalar_device = first_param.device if self._is_tpu else "cpu"
         # Single packed (num_groups, 6) hyperparameter buffer copied once per step (eliminates 94x eager .fill_() / per-param H2D syncs)
         self._hparams_cpu = torch.zeros((max(1, len(param_groups)), 6), dtype=torch.float32)
         self._hparams_dev = torch.zeros((max(1, len(param_groups)), 6), dtype=torch.float32, device=self._scalar_device)
         self._step_count = 0
+        self._rank_t = None
+        self._compiled_tpu_steps: dict[int, tuple] = {}
+
+    def _use_compiled_tpu_step(self) -> bool:
+        return (
+            self._is_tpu
+            and os.environ.get("NANOCHAT_TPU_COMPILED_OPTIM", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+
+    def _ensure_state_initialized(self, rank: int, world_size: int) -> None:
+        """Ensure all AdamW and Muon state tensors exist with exact sharded shapes."""
+        for group in self.param_groups:
+            kind = group['kind']
+            if kind == 'adamw':
+                for p in group['params']:
+                    state = self.state[p]
+                    if not state:
+                        is_small = (world_size == 1) or (p.numel() < 1024)
+                        if is_small:
+                            p_slice = p
+                        else:
+                            assert p.shape[0] % world_size == 0, (
+                                f"AdamW reduce_scatter requires shape[0] ({p.shape[0]}) divisible by world_size ({world_size})"
+                            )
+                            rank_size = p.shape[0] // world_size
+                            p_slice = p[rank * rank_size:(rank + 1) * rank_size]
+                        state['step'] = 0
+                        state['exp_avg'] = torch.zeros_like(p_slice)
+                        state['exp_avg_sq'] = torch.zeros_like(p_slice)
+            elif kind == 'muon':
+                params = group['params']
+                p0 = params[0]
+                shape, device, dtype = p0.shape, p0.device, p0.dtype
+                chunk_size = len(params) if world_size == 1 else (len(params) + world_size - 1) // world_size
+                state = self.state[p0]
+                if "momentum_buffer" not in state:
+                    state["momentum_buffer"] = torch.zeros(chunk_size, *shape, dtype=dtype, device=device)
+                if "second_momentum_buffer" not in state:
+                    state_shape = (chunk_size, shape[-2], 1) if shape[-2] >= shape[-1] else (chunk_size, 1, shape[-1])
+                    state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
+            else:
+                raise ValueError(f"Unknown optimizer kind: {kind}")
+
+    def _pack_hparams(self, increment_adamw_steps: bool = False) -> Tensor:
+        """Pack all group hyperparameters on CPU and perform ONE H2D transfer."""
+        self._step_count += 1
+        if len(self.param_groups) > self._hparams_cpu.size(0):
+            self._hparams_cpu = torch.zeros((len(self.param_groups), 6), dtype=torch.float32)
+            self._hparams_dev = torch.zeros((len(self.param_groups), 6), dtype=torch.float32, device=self._scalar_device)
+        for g_idx, group in enumerate(self.param_groups):
+            if group['kind'] == 'adamw':
+                p0 = group['params'][0]
+                next_step = self.state[p0].get('step', 0) + 1 if self.state[p0] else 1
+                self._hparams_cpu[g_idx, 0] = next_step
+                self._hparams_cpu[g_idx, 1] = group['lr']
+                self._hparams_cpu[g_idx, 2] = group['betas'][0]
+                self._hparams_cpu[g_idx, 3] = group['betas'][1]
+                self._hparams_cpu[g_idx, 4] = group['eps']
+                self._hparams_cpu[g_idx, 5] = group['weight_decay']
+                if increment_adamw_steps:
+                    for p in group['params']:
+                        self.state[p]['step'] += 1
+            elif group['kind'] == 'muon':
+                shape = group['params'][0].shape
+                scaled_lr = group['lr'] * max(1.0, shape[-2] / shape[-1])**0.5
+                self._hparams_cpu[g_idx, 0] = group['momentum']
+                self._hparams_cpu[g_idx, 1] = scaled_lr
+                self._hparams_cpu[g_idx, 2] = group['weight_decay']
+                self._hparams_cpu[g_idx, 3] = group['beta2']
+        self._hparams_dev.copy_(self._hparams_cpu)
+        return self._hparams_dev
+
+    def _build_tpu_step_spec(self, world_size: int) -> list[dict]:
+        """Build static group layout metadata for compiled in-graph TPU step."""
+        specs: list[dict] = []
+        p_idx = 0
+        s_idx = 0
+        for g_idx, group in enumerate(self.param_groups):
+            kind = group['kind']
+            if kind == 'adamw':
+                entries = []
+                for p in group['params']:
+                    is_small = (world_size == 1) or (p.numel() < 1024)
+                    if not is_small:
+                        assert p.shape[0] % world_size == 0, (
+                            f"AdamW reduce_scatter requires shape[0] ({p.shape[0]}) divisible by world_size ({world_size})"
+                        )
+                    rank_size = p.shape[0] if is_small else (p.shape[0] // world_size)
+                    entries.append((p_idx, s_idx, is_small, rank_size))
+                    p_idx += 1
+                    s_idx += 2
+                specs.append(dict(kind='adamw', g_idx=g_idx, entries=tuple(entries)))
+            elif kind == 'muon':
+                params = group['params']
+                k = len(params)
+                p_indices = tuple(range(p_idx, p_idx + k))
+                p_idx += k
+                shape = tuple(params[0].shape)
+                chunk_size = k if world_size == 1 else (k + world_size - 1) // world_size
+                padded_num_params = chunk_size * world_size
+                red_dim = -1 if shape[-2] >= shape[-1] else -2
+                specs.append(dict(
+                    kind='muon',
+                    g_idx=g_idx,
+                    p_indices=p_indices,
+                    s_idx=s_idx,
+                    k=k,
+                    chunk_size=chunk_size,
+                    padded_num_params=padded_num_params,
+                    shape=shape,
+                    ns_steps=int(group['ns_steps']),
+                    red_dim=red_dim,
+                ))
+                s_idx += 2
+            else:
+                raise ValueError(f"Unknown optimizer kind: {kind}")
+        return specs
+
+    def get_tpu_step_flat_tensors(self, rank: int, world_size: int) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...], Tensor | None]:
+        """Return (flat_params, flat_states, rank_t) aligned with _build_tpu_step_spec(world_size)."""
+        self._ensure_state_initialized(rank, world_size)
+        flat_params: list[Tensor] = []
+        flat_states: list[Tensor] = []
+        for group in self.param_groups:
+            kind = group['kind']
+            if kind == 'adamw':
+                for p in group['params']:
+                    flat_params.append(p)
+                    st = self.state[p]
+                    flat_states.append(st['exp_avg'])
+                    flat_states.append(st['exp_avg_sq'])
+            elif kind == 'muon':
+                params = group['params']
+                flat_params.extend(params)
+                st = self.state[params[0]]
+                flat_states.append(st['momentum_buffer'])
+                flat_states.append(st['second_momentum_buffer'])
+        if world_size > 1:
+            if self._rank_t is None:
+                self._rank_t = torch.tensor([rank], dtype=torch.int64, device=self._scalar_device)
+            rank_t = self._rank_t
+        else:
+            rank_t = None
+        return tuple(flat_params), tuple(flat_states), rank_t
+
+    @staticmethod
+    def _run_tpu_step_in_graph(
+        flat_params: tuple[Tensor, ...],
+        flat_grads: tuple[Tensor, ...],
+        flat_states: tuple[Tensor, ...],
+        hparams_dev: Tensor,
+        rank_t: Tensor | None,
+        specs: list[dict],
+        world_size: int,
+        pg,
+    ) -> None:
+        """
+        Pure in-graph 3-phase MuonAdamW step using torch.distributed._functional_collectives.
+        100% SPMD-identical across ranks (uses rank_t tensor indexing and zero-padded Muon chunks)
+        so torch.tpu.distributed.spmd_safe fuses all collectives and math into a single XLA graph.
+        """
+        # Phase 1: Issue all reduce ops (all_reduce / reduce_scatter_tensor) first
+        # so XLA can coalesce compatible collectives and schedule them asynchronously.
+        reduced_grads: list = []
+        for spec in specs:
+            if spec['kind'] == 'adamw':
+                group_reduced = []
+                for p_idx, _s_idx, is_small, _rank_size in spec['entries']:
+                    g = flat_grads[p_idx]
+                    if world_size == 1:
+                        group_reduced.append(g)
+                    elif is_small:
+                        group_reduced.append(funcol.all_reduce(g, "avg", group=pg))
+                    else:
+                        group_reduced.append(funcol.reduce_scatter_tensor(g, "avg", scatter_dim=0, group=pg))
+                reduced_grads.append(group_reduced)
+            else:
+                p_indices = spec['p_indices']
+                k = spec['k']
+                padded_n = spec['padded_num_params']
+                grad_stack = torch.stack([flat_grads[i] for i in p_indices])
+                if world_size == 1:
+                    reduced_grads.append(grad_stack)
+                else:
+                    if k < padded_n:
+                        pad_g = torch.zeros(
+                            (padded_n - k, *spec['shape']),
+                            dtype=grad_stack.dtype,
+                            device=grad_stack.device,
+                        )
+                        stacked_grads = torch.cat([grad_stack, pad_g], dim=0)
+                    else:
+                        stacked_grads = grad_stack
+                    reduced_grads.append(
+                        funcol.reduce_scatter_tensor(stacked_grads, "avg", scatter_dim=0, group=pg)
+                    )
+
+        # Phase 2: Compute all AdamW & Muon updates and issue all all_gather_tensor ops
+        writebacks: list[tuple[list[Tensor] | Tensor, Tensor, bool]] = []
+        for spec, red in zip(specs, reduced_grads):
+            g_idx = spec['g_idx']
+            if spec['kind'] == 'adamw':
+                hp = hparams_dev[g_idx]
+                for (p_idx, s_idx, is_small, rank_size), grad_slice in zip(spec['entries'], red):
+                    p = flat_params[p_idx]
+                    exp_avg = flat_states[s_idx]
+                    exp_avg_sq = flat_states[s_idx + 1]
+                    if is_small:
+                        _adamw_step_impl(p, grad_slice, exp_avg, exp_avg_sq, hp, write_back_p=True)
+                    else:
+                        p_slice = p.view(world_size, rank_size, *p.shape[1:]).index_select(0, rank_t).squeeze(0)
+                        p_slice_new = _adamw_step_impl(p_slice, grad_slice, exp_avg, exp_avg_sq, hp, write_back_p=False)
+                        p_full = funcol.all_gather_tensor(p_slice_new, gather_dim=0, group=pg)
+                        writebacks.append((p, p_full, False))
+            else:
+                p_indices = spec['p_indices']
+                s_idx = spec['s_idx']
+                k = spec['k']
+                chunk_size = spec['chunk_size']
+                padded_n = spec['padded_num_params']
+                shape = spec['shape']
+                hp = hparams_dev[g_idx, :4]
+                group_params = [flat_params[i] for i in p_indices]
+                mom_buf = flat_states[s_idx]
+                sec_mom_buf = flat_states[s_idx + 1]
+
+                param_stack = torch.stack(group_params)
+                if world_size == 1:
+                    stacked_owned = param_stack
+                else:
+                    if k < padded_n:
+                        pad_p = torch.zeros(
+                            (padded_n - k, *shape),
+                            dtype=param_stack.dtype,
+                            device=param_stack.device,
+                        )
+                        stacked_params_in = torch.cat([param_stack, pad_p], dim=0)
+                    else:
+                        stacked_params_in = param_stack
+                    stacked_owned = stacked_params_in.view(world_size, chunk_size, *shape).index_select(0, rank_t).squeeze(0)
+
+                updated_owned = _muon_step_impl(
+                    red, stacked_owned, mom_buf, sec_mom_buf,
+                    hp, spec['ns_steps'], spec['red_dim'],
+                )
+                if world_size == 1:
+                    writebacks.append((group_params, updated_owned, True))
+                else:
+                    stacked_params_out = funcol.all_gather_tensor(updated_owned, gather_dim=0, group=pg)
+                    writebacks.append((group_params, stacked_params_out[:k], True))
+
+        # Phase 3: Write back all gathered / updated parameters in place
+        for dst, src, is_muon_stack in writebacks:
+            if is_muon_stack:
+                for p, u in zip(dst, src.unbind(0)):
+                    p.copy_(u)
+            else:
+                dst.copy_(src)
+
+    def _get_or_build_compiled_tpu_step(self, world_size: int):
+        cached = self._compiled_tpu_steps.get(world_size)
+        if cached is not None:
+            return cached
+        specs = self._build_tpu_step_spec(world_size)
+        pg = dist.group.WORLD if world_size > 1 else None
+
+        def _step_fn(flat_params, flat_grads, flat_states, hparams_dev, rank_t):
+            MuonAdamW._run_tpu_step_in_graph(
+                flat_params, flat_grads, flat_states, hparams_dev, rank_t, specs, world_size, pg,
+            )
+
+        if world_size > 1:
+            _step_fn = _spmd_safe_decorator(_step_fn)
+        compiled = torch.compile(_step_fn, backend="tpu", dynamic=False, fullgraph=True)
+        self._compiled_tpu_steps[world_size] = (compiled, specs)
+        return compiled, specs
 
     def _reduce_adamw(self, group: dict, world_size: int) -> dict:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
@@ -418,29 +741,16 @@ class MuonAdamW(torch.optim.Optimizer):
             rank = 0
             world_size = 1
 
+        if self._use_compiled_tpu_step():
+            flat_params, flat_states, rank_t = self.get_tpu_step_flat_tensors(rank, world_size)
+            flat_grads = tuple(p.grad for p in flat_params)
+            hparams_dev = self._pack_hparams(increment_adamw_steps=True)
+            compiled_step, _specs = self._get_or_build_compiled_tpu_step(world_size)
+            compiled_step(flat_params, flat_grads, flat_states, hparams_dev, rank_t)
+            return
+
         # Pack all group hyperparameters on CPU and perform ONE H2D transfer per step
-        self._step_count += 1
-        if len(self.param_groups) > self._hparams_cpu.size(0):
-            self._hparams_cpu = torch.zeros((len(self.param_groups), 6), dtype=torch.float32)
-            self._hparams_dev = torch.zeros((len(self.param_groups), 6), dtype=torch.float32, device=self._scalar_device)
-        for g_idx, group in enumerate(self.param_groups):
-            if group['kind'] == 'adamw':
-                p0 = group['params'][0]
-                next_step = self.state[p0].get('step', 0) + 1 if self.state[p0] else 1
-                self._hparams_cpu[g_idx, 0] = next_step
-                self._hparams_cpu[g_idx, 1] = group['lr']
-                self._hparams_cpu[g_idx, 2] = group['betas'][0]
-                self._hparams_cpu[g_idx, 3] = group['betas'][1]
-                self._hparams_cpu[g_idx, 4] = group['eps']
-                self._hparams_cpu[g_idx, 5] = group['weight_decay']
-            elif group['kind'] == 'muon':
-                shape = group['params'][0].shape
-                scaled_lr = group['lr'] * max(1.0, shape[-2] / shape[-1])**0.5
-                self._hparams_cpu[g_idx, 0] = group['momentum']
-                self._hparams_cpu[g_idx, 1] = scaled_lr
-                self._hparams_cpu[g_idx, 2] = group['weight_decay']
-                self._hparams_cpu[g_idx, 3] = group['beta2']
-        self._hparams_dev.copy_(self._hparams_cpu)
+        self._pack_hparams(increment_adamw_steps=False)
 
         # Phase 1: launch all async reduce ops
         reduce_infos: list[dict] = []

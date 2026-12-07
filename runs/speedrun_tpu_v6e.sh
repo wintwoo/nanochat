@@ -45,20 +45,26 @@ export TORCH_TPU_DEVICES_PER_HOST="${TORCH_TPU_DEVICES_PER_HOST:-$NPROC_PER_NODE
 export TORCH_COMPILE_FORCE_DISABLE_CACHES="${TORCH_COMPILE_FORCE_DISABLE_CACHES:-1}"
 # Enable Pallas ragged_paged_attention for TPU KV-cache decode (default ON; set to 0 for static masked SDPA)
 export NANOCHAT_TPU_PAGED_ATTENTION="${NANOCHAT_TPU_PAGED_ATTENTION:-1}"
+# Phase 3.6 compiled in-graph MuonAdamW (WS5) + fused final micro-step/optimizer (WS6)
+# Note: set NANOCHAT_TPU_FUSED_FINAL_OPT=0 when scaling to d32 (2.82B) to save ~4.3 GiB HBM stack.
+export NANOCHAT_TPU_COMPILED_OPTIM="${NANOCHAT_TPU_COMPILED_OPTIM:-1}"
+export NANOCHAT_TPU_FUSED_FINAL_OPT="${NANOCHAT_TPU_FUSED_FINAL_OPT:-1}"
 echo "Launching distributed TPU v6e training with NPROC_PER_NODE=${NPROC_PER_NODE} (TORCH_TPU_TOPOLOGY=${TORCH_TPU_TOPOLOGY:-unset})"
 
 # -----------------------------------------------------------------------------
-# Base model pretraining (native BF16 on TPU v6e-4; --fp8 disabled on v6e)
-# d24 (1.384B params, vocab=32768) fits comfortably within 32 GiB HBM at device-batch-size=4
-# (device-batch-size=8 OOMs at compile time due to unchunked FP32 lm_head/CE logits).
+# Base model pretraining (native BF16 on TPU v6e; --fp8 disabled on v6e)
+# d24 (1.384B params, vocab=32768) fits within 32 GiB HBM at device-batch-size=4 with WS1 chunked CE,
+# WS4 compiled grad_accum, and WS5/WS6 compiled optimizer fusion; total-batch-size=524288 (ga=8 on v6e-8)
+# matches nanochat's B_REF and halves collective/optimizer overhead per token.
 # SSSL sliding-window attention is accelerated by Pallas Splash Attention (torch.tpu.ops.splash_sdpa).
-# base_train.py automatically increases grad_accum_steps to preserve total_batch_size.
 torchrun --standalone --nproc_per_node="$NPROC_PER_NODE" -m scripts.base_train -- \
   --device-type=tpu \
   --depth=24 \
   --target-param-data-ratio=8 \
   --device-batch-size=4 \
+  --total-batch-size=524288 \
   --window-pattern=SSSL \
+  --log-every=5 \
   --run="$WANDB_RUN"
 
 # Evaluate base model

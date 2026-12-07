@@ -26,6 +26,7 @@ import torch
 import torch.distributed as dist
 
 from nanochat.gpt import GPT, GPTConfig, Linear
+from nanochat.optim import MuonAdamW, _spmd_safe_decorator
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, get_tpu_device_name, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized, create_tpu_profiler
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
@@ -431,18 +432,36 @@ use_tpu_compiled_grad_accum = (
     and scaler is None
     and os.environ.get("NANOCHAT_TPU_COMPILED_GRAD_ACCUM", "1").strip().lower() not in ("0", "false", "no", "off")
 )
+# WS6: Further fuse the final micro-step's fwd + bwd + grad_accum with the compiled in-graph
+# MuonAdamW.step() into a single spmd_safe XLA graph so XLA's async collective scheduler can
+# overlap gradient reduce_scatter with earlier layers' backward matmuls.
+use_tpu_fused_final_opt = (
+    use_tpu_compiled_grad_accum
+    and isinstance(optimizer, MuonAdamW)
+    and optimizer._use_compiled_tpu_step()
+    and os.environ.get("NANOCHAT_TPU_FUSED_FINAL_OPT", "1").strip().lower() not in ("0", "false", "no", "off")
+)
 if use_tpu_compiled_grad_accum:
-    _tpu_train_params = [p for p in orig_model.parameters() if p.requires_grad]
     _tpu_inv_ga = 1.0 / grad_accum_steps
+    if use_tpu_fused_final_opt:
+        _tpu_opt_specs = optimizer._build_tpu_step_spec(ddp_world_size)
+        _tpu_opt_pg = dist.group.WORLD if ddp_world_size > 1 else None
+        _tpu_train_params = [p for group in optimizer.param_groups for p in group["params"]]
+        assert all(p.requires_grad for p in _tpu_train_params), "All optimizer params must require grad"
+    else:
+        _tpu_train_params = [p for p in orig_model.parameters() if p.requires_grad]
 
-    @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
-    def _tpu_micro_step_first(x_, y_):
-        loss_ = orig_model(x_, y_)
-        scaled_ = loss_ * _tpu_inv_ga if grad_accum_steps > 1 else loss_
-        grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
-        return loss_.detach(), grads_
+    if not (use_tpu_fused_final_opt and grad_accum_steps == 1):
+        @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
+        def _tpu_micro_step_first(x_, y_):
+            loss_ = orig_model(x_, y_)
+            scaled_ = loss_ * _tpu_inv_ga if grad_accum_steps > 1 else loss_
+            grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
+            return loss_.detach(), grads_
+    else:
+        _tpu_micro_step_first = None
 
-    if grad_accum_steps > 1:
+    if grad_accum_steps > 1 and not (use_tpu_fused_final_opt and grad_accum_steps == 2):
         @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
         def _tpu_micro_step_accum(x_, y_, acc_grads_):
             loss_ = orig_model(x_, y_)
@@ -453,6 +472,38 @@ if use_tpu_compiled_grad_accum:
             return loss_.detach()
     else:
         _tpu_micro_step_accum = None
+
+    if use_tpu_fused_final_opt:
+        if grad_accum_steps > 1:
+            def _tpu_micro_step_final_and_step_fn(x_, y_, acc_grads_, flat_params_, flat_states_, hparams_dev_, rank_t_):
+                loss_ = orig_model(x_, y_)
+                scaled_ = loss_ * _tpu_inv_ga
+                grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
+                final_grads_ = tuple(a_ + g_ for a_, g_ in zip(acc_grads_, grads_))
+                with torch.no_grad():
+                    MuonAdamW._run_tpu_step_in_graph(
+                        flat_params_, final_grads_, flat_states_, hparams_dev_, rank_t_,
+                        _tpu_opt_specs, ddp_world_size, _tpu_opt_pg,
+                    )
+                return loss_.detach()
+        else:
+            def _tpu_micro_step_final_and_step_fn(x_, y_, flat_params_, flat_states_, hparams_dev_, rank_t_):
+                loss_ = orig_model(x_, y_)
+                grads_ = torch.autograd.grad(loss_, _tpu_train_params)
+                with torch.no_grad():
+                    MuonAdamW._run_tpu_step_in_graph(
+                        flat_params_, grads_, flat_states_, hparams_dev_, rank_t_,
+                        _tpu_opt_specs, ddp_world_size, _tpu_opt_pg,
+                    )
+                return loss_.detach()
+
+        if ddp_world_size > 1:
+            _tpu_micro_step_final_and_step_fn = _spmd_safe_decorator(_tpu_micro_step_final_and_step_fn)
+        _tpu_micro_step_final_and_step = torch.compile(
+            _tpu_micro_step_final_and_step_fn, backend="tpu", dynamic=False, fullgraph=True
+        )
+    else:
+        _tpu_micro_step_final_and_step = None
 
 # Go!
 while True:
@@ -569,7 +620,37 @@ while True:
         synchronize()
         _t_window = time.time()
         _steps_in_window = 0
-    if use_tpu_compiled_grad_accum:
+    if use_tpu_fused_final_opt:
+        # Prepare optimizer schedules & H2D hparams before micro-steps so the final micro-step
+        # fuses fwd + bwd + grad_accum + MuonAdamW.step() in one spmd_safe XLA graph.
+        lrm = get_lr_multiplier(step)
+        muon_momentum = get_muon_momentum(step)
+        muon_weight_decay = get_weight_decay(step)
+        for group in optimizer.param_groups:
+            group["lr"] = group["initial_lr"] * lrm
+            if group['kind'] == 'muon':
+                group["momentum"] = muon_momentum
+                group["weight_decay"] = muon_weight_decay
+        flat_params, flat_states, rank_t = optimizer.get_tpu_step_flat_tensors(ddp_rank, ddp_world_size)
+        hparams_dev = optimizer._pack_hparams(increment_adamw_steps=True)
+        acc_grads = None
+        for micro_step in range(grad_accum_steps):
+            if micro_step == grad_accum_steps - 1:
+                if grad_accum_steps == 1:
+                    train_loss = _tpu_micro_step_final_and_step(
+                        x, y, flat_params, flat_states, hparams_dev, rank_t
+                    )
+                else:
+                    train_loss = _tpu_micro_step_final_and_step(
+                        x, y, acc_grads, flat_params, flat_states, hparams_dev, rank_t
+                    )
+            elif micro_step == 0:
+                train_loss, acc_grads = _tpu_micro_step_first(x, y)
+            else:
+                train_loss = _tpu_micro_step_accum(x, y, acc_grads)
+            x, y, dataloader_state_dict = next(train_loader)
+        acc_grads = None
+    elif use_tpu_compiled_grad_accum:
         acc_grads = None
         for micro_step in range(grad_accum_steps):
             if micro_step == 0:
@@ -591,28 +672,29 @@ while True:
             else:
                 loss.backward()
             x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
-    # step the optimizer
-    lrm = get_lr_multiplier(step)
-    muon_momentum = get_muon_momentum(step)
-    muon_weight_decay = get_weight_decay(step)
-    for group in optimizer.param_groups:
-        group["lr"] = group["initial_lr"] * lrm
-        if group['kind'] == 'muon':
-            group["momentum"] = muon_momentum
-            group["weight_decay"] = muon_weight_decay
-    if scaler is not None:
-        scaler.unscale_(optimizer)
-        # In distributed training, all ranks must agree on whether to skip the step.
-        # Each rank may independently encounter inf/nan gradients, so we all-reduce
-        # the found_inf flag (MAX = if any rank found inf, all ranks skip).
-        if is_ddp_initialized():
-            for v in scaler._found_inf_per_device(optimizer).values():
-                dist.all_reduce(v, op=dist.ReduceOp.MAX)
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        optimizer.step()
-    model.zero_grad(set_to_none=True)
+    # step the optimizer (already fused into final micro-step when use_tpu_fused_final_opt)
+    if not use_tpu_fused_final_opt:
+        lrm = get_lr_multiplier(step)
+        muon_momentum = get_muon_momentum(step)
+        muon_weight_decay = get_weight_decay(step)
+        for group in optimizer.param_groups:
+            group["lr"] = group["initial_lr"] * lrm
+            if group['kind'] == 'muon':
+                group["momentum"] = muon_momentum
+                group["weight_decay"] = muon_weight_decay
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+            # In distributed training, all ranks must agree on whether to skip the step.
+            # Each rank may independently encounter inf/nan gradients, so we all-reduce
+            # the found_inf flag (MAX = if any rank found inf, all ranks skip).
+            if is_ddp_initialized():
+                for v in scaler._found_inf_per_device(optimizer).values():
+                    dist.all_reduce(v, op=dist.ReduceOp.MAX)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+        model.zero_grad(set_to_none=True)
     if args.log_every <= 1:
         train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
         synchronize()
