@@ -45,10 +45,18 @@ export TORCH_TPU_DEVICES_PER_HOST="${TORCH_TPU_DEVICES_PER_HOST:-$NPROC_PER_NODE
 export TORCH_COMPILE_FORCE_DISABLE_CACHES="${TORCH_COMPILE_FORCE_DISABLE_CACHES:-1}"
 # Enable Pallas ragged_paged_attention for TPU KV-cache decode (default ON; set to 0 for static masked SDPA)
 export NANOCHAT_TPU_PAGED_ATTENTION="${NANOCHAT_TPU_PAGED_ATTENTION:-1}"
-# Phase 3.6 compiled in-graph MuonAdamW (WS5) + fused final micro-step/optimizer (WS6)
-# Note: set NANOCHAT_TPU_FUSED_FINAL_OPT=0 when scaling to d32 (2.82B) to save ~4.3 GiB HBM stack.
+# Phase 3.6–3.8 compiled in-graph MuonAdamW (WS5), fused final micro-step/optimizer (WS6),
+# BF16 model weights + sharded FP32 master params (WS11), and SparseCore collective offload + LHS (WS12).
+# Note: when scaling to d32 (2.82B), set NANOCHAT_TPU_FUSED_FINAL_OPT=0 to save ~4.3 GiB HBM stack,
+# and unset LIBTPU_INIT_ARGS (SparseCore/LHS overlap requires FUSED_FINAL_OPT=1; with FUSED=0 it adds
+# ~120 ms across ga=16 non-collective micro-steps).
 export NANOCHAT_TPU_COMPILED_OPTIM="${NANOCHAT_TPU_COMPILED_OPTIM:-1}"
 export NANOCHAT_TPU_FUSED_FINAL_OPT="${NANOCHAT_TPU_FUSED_FINAL_OPT:-1}"
+export NANOCHAT_TPU_BF16_WEIGHTS="${NANOCHAT_TPU_BF16_WEIGHTS:-1}"
+export NANOCHAT_TPU_MUON_BUCKET_SIZE="${NANOCHAT_TPU_MUON_BUCKET_SIZE:-0}"
+if [ "${NANOCHAT_TPU_FUSED_FINAL_OPT}" = "1" ] && [ -z "${LIBTPU_INIT_ARGS+x}" ]; then
+  export LIBTPU_INIT_ARGS="--xla_tpu_enable_sparse_core_collective_aggregator=true --xla_tpu_enable_latency_hiding_layer_scheduler=true --xla_tpu_enable_sparse_core_offload_queuing_in_lhs=true --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_3d_all_gather=true --xla_tpu_enable_async_collective_fusion_fuse_all_gather=false --xla_enable_async_all_gather=true --xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=false --xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter=true --xla_tpu_enable_sparse_core_hierarchical_reduce_scatter=true --xla_tpu_enable_sparse_core_reduce_scatter_v2=true"
+fi
 echo "Launching distributed TPU v6e training with NPROC_PER_NODE=${NPROC_PER_NODE} (TORCH_TPU_TOPOLOGY=${TORCH_TPU_TOPOLOGY:-unset})"
 
 # -----------------------------------------------------------------------------
