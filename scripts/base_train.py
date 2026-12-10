@@ -28,7 +28,7 @@ import torch.distributed as dist
 from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.optim import MuonAdamW, _spmd_safe_decorator
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
-from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, get_tpu_device_name, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized, create_tpu_profiler
+from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, get_tpu_device_name, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized, create_tpu_profiler, tpu_bf16_weights_enabled
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
 from nanochat.loss_eval import evaluate_bpb
@@ -166,11 +166,21 @@ base_dir = get_base_dir()
 output_dirname = args.model_tag if args.model_tag else f"d{args.depth}" # e.g. d12
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 resuming = args.resume_from_step != -1
+_legacy_fp32_muon_weights: dict[str, torch.Tensor] | None = None
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
+    if tpu_bf16_weights_enabled(device_type):
+        if any(p.dtype != torch.bfloat16 for p in model.transformer.h.parameters()):
+            _legacy_fp32_muon_weights = {
+                name: p.detach().cpu() for name, p in model.transformer.h.named_parameters()
+            }
+            model.transformer.h.to(dtype=torch.bfloat16)
+    elif device_type == "tpu":
+        if any(p.dtype == torch.bfloat16 for p in model.transformer.h.parameters()):
+            model.transformer.h.to(dtype=torch.float32)
 
 # -----------------------------------------------------------------------------
 # FP8 training initialization and management (this has to be done before torch.compile)
@@ -330,6 +340,14 @@ optimizer = model.setup_optimizer(
 if resuming:
     optimizer.load_state_dict(optimizer_data)
     del optimizer_data
+    if _legacy_fp32_muon_weights is not None:
+        fp32_by_id = {
+            id(p): _legacy_fp32_muon_weights[name]
+            for name, p in orig_model.transformer.h.named_parameters()
+            if name in _legacy_fp32_muon_weights
+        }
+        optimizer.seed_muon_master_params(fp32_by_id, ddp_rank, ddp_world_size)
+        _legacy_fp32_muon_weights = None
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
@@ -451,12 +469,24 @@ if use_tpu_compiled_grad_accum:
     else:
         _tpu_train_params = [p for p in orig_model.parameters() if p.requires_grad]
 
+    # WS11: Keep gradient accumulation buffers in float32 for BF16 Muon matrix weights
+    # (lm_head & tiny scalars are already float32; wte & value_embeds stay native bfloat16).
+    _muon_param_ids = {
+        id(p) for group in optimizer.param_groups if group.get("kind") == "muon" for p in group["params"]
+    }
+    _tpu_fp32_acc_mask = tuple(
+        (id(p) in _muon_param_ids and p.dtype != torch.float32) for p in _tpu_train_params
+    )
+    _tpu_has_fp32_acc_upcast = any(_tpu_fp32_acc_mask)
+
     if not (use_tpu_fused_final_opt and grad_accum_steps == 1):
         @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
         def _tpu_micro_step_first(x_, y_):
             loss_ = orig_model(x_, y_)
             scaled_ = loss_ * _tpu_inv_ga if grad_accum_steps > 1 else loss_
             grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
+            if grad_accum_steps > 1 and _tpu_has_fp32_acc_upcast:
+                grads_ = tuple(g_.float() if up else g_ for g_, up in zip(grads_, _tpu_fp32_acc_mask))
             return loss_.detach(), grads_
     else:
         _tpu_micro_step_first = None
@@ -467,8 +497,8 @@ if use_tpu_compiled_grad_accum:
             loss_ = orig_model(x_, y_)
             scaled_ = loss_ * _tpu_inv_ga
             grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
-            for a_, g_ in zip(acc_grads_, grads_):
-                a_.add_(g_)
+            for a_, g_, up in zip(acc_grads_, grads_, _tpu_fp32_acc_mask):
+                a_.add_(g_.float() if up else g_)
             return loss_.detach()
     else:
         _tpu_micro_step_accum = None
@@ -479,7 +509,10 @@ if use_tpu_compiled_grad_accum:
                 loss_ = orig_model(x_, y_)
                 scaled_ = loss_ * _tpu_inv_ga
                 grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
-                final_grads_ = tuple(a_ + g_ for a_, g_ in zip(acc_grads_, grads_))
+                final_grads_ = tuple(
+                    a_ + (g_.float() if up else g_)
+                    for a_, g_, up in zip(acc_grads_, grads_, _tpu_fp32_acc_mask)
+                )
                 with torch.no_grad():
                     MuonAdamW._run_tpu_step_in_graph(
                         flat_params_, final_grads_, flat_states_, hparams_dev_, rank_t_,
@@ -658,8 +691,12 @@ while True:
             else:
                 train_loss = _tpu_micro_step_accum(x, y, acc_grads)
             x, y, dataloader_state_dict = next(train_loader)
-        for p, g in zip(_tpu_train_params, acc_grads):
-            p.grad = g
+        if _tpu_has_fp32_acc_upcast and grad_accum_steps > 1:
+            _tpu_step_grads = dict(zip(_tpu_train_params, acc_grads))
+        else:
+            _tpu_step_grads = None
+            for p, g in zip(_tpu_train_params, acc_grads):
+                p.grad = g
         acc_grads = None
     else:
         for micro_step in range(grad_accum_steps):
@@ -693,7 +730,11 @@ while True:
             scaler.step(optimizer)
             scaler.update()
         else:
-            optimizer.step()
+            if use_tpu_compiled_grad_accum and _tpu_step_grads is not None:
+                optimizer.step(grads=_tpu_step_grads)
+                _tpu_step_grads = None
+            else:
+                optimizer.step()
         model.zero_grad(set_to_none=True)
     if args.log_every <= 1:
         train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point

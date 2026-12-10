@@ -19,7 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
+from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE, tpu_bf16_weights_enabled
 from nanochat.optim import MuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
@@ -303,6 +303,10 @@ class GPT(nn.Module):
             self.transformer.wte.to(dtype=COMPUTE_DTYPE)
             for ve in self.value_embeds.values():
                 ve.to(dtype=COMPUTE_DTYPE)
+        # WS11: Store transformer matrix weights in bfloat16 on TPU while MuonAdamW maintains
+        # sharded 1/world_size FP32 master_params (lm_head and tiny scalars stay float32).
+        if tpu_bf16_weights_enabled(self.get_device().type):
+            self.transformer.h.to(dtype=torch.bfloat16)
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=100000, device=None):
         # TODO: bump base theta more? e.g. 100K is more common more recently

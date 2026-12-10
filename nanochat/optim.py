@@ -317,6 +317,110 @@ class MuonAdamW(torch.optim.Optimizer):
             and os.environ.get("NANOCHAT_TPU_COMPILED_OPTIM", "1").strip().lower() not in ("0", "false", "no", "off")
         )
 
+    def _use_tpu_bf16_muon_reduce_scatter(self) -> bool:
+        return (
+            self._is_tpu
+            and COMPUTE_DTYPE == torch.bfloat16
+            and os.environ.get("NANOCHAT_TPU_BF16_MUON_REDUCE_SCATTER", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+
+    def _get_tpu_muon_bucket_size(self) -> int:
+        raw = os.environ.get("NANOCHAT_TPU_MUON_BUCKET_SIZE", "0").strip()
+        if not raw:
+            return 0
+        val = int(raw)
+        assert val >= 0, f"NANOCHAT_TPU_MUON_BUCKET_SIZE must be >= 0, got {val}"
+        return val
+
+    def _get_muon_bucket_layout(self, k: int, world_size: int):
+        """Return (bucket_size, num_buckets, bucket_chunk_size) if layer bucketing applies, else None."""
+        bucket_size = self._get_tpu_muon_bucket_size()
+        if (
+            world_size > 1
+            and bucket_size > 0
+            and bucket_size % world_size == 0
+            and k % bucket_size == 0
+            and bucket_size < k
+        ):
+            return bucket_size, k // bucket_size, bucket_size // world_size
+        return None
+
+    def _init_muon_master_params(self, params: list[Tensor], rank: int, world_size: int, fp32_source: dict[int, Tensor] | None = None) -> Tensor:
+        """Allocate and populate this rank's sharded FP32 master_params for a BF16 Muon group."""
+        p0 = params[0]
+        k = len(params)
+        shape, device = p0.shape, p0.device
+        chunk_size = k if world_size == 1 else (k + world_size - 1) // world_size
+        master = torch.zeros(chunk_size, *shape, dtype=torch.float32, device=device)
+
+        def _src_fp32(p: Tensor) -> Tensor:
+            if fp32_source is not None and id(p) in fp32_source:
+                return fp32_source[id(p)].detach().to(device=device, dtype=torch.float32)
+            return p.detach().to(dtype=torch.float32)
+
+        bkt_layout = self._get_muon_bucket_layout(k, world_size)
+        if bkt_layout is not None:
+            bucket_size, num_buckets, b_chunk = bkt_layout
+            for b in range(num_buckets):
+                b_start = (num_buckets - 1 - b) * bucket_size
+                b_params = params[b_start:b_start + bucket_size]
+                owned_start = rank * b_chunk
+                for i in range(b_chunk):
+                    master[b * b_chunk + i].copy_(_src_fp32(b_params[owned_start + i]))
+        else:
+            start_idx = rank * chunk_size
+            num_owned = min(chunk_size, max(0, k - start_idx))
+            for i in range(num_owned):
+                master[i].copy_(_src_fp32(params[start_idx + i]))
+        return master
+
+    def seed_muon_master_params(self, fp32_source: dict[int, Tensor], rank: int, world_size: int) -> None:
+        """Populate missing sharded FP32 master_params from exact FP32 source tensors (e.g. legacy checkpoint resume)."""
+        for group in self.param_groups:
+            if group["kind"] == "muon" and group["params"]:
+                params = group["params"]
+                p0 = params[0]
+                if p0.dtype != torch.float32:
+                    state = self.state[p0]
+                    if "master_params" not in state:
+                        state["master_params"] = self._init_muon_master_params(params, rank, world_size, fp32_source=fp32_source)
+
+    def load_state_dict(self, state_dict):
+        """Load optimizer state while preserving FP32 dtypes for Muon master_params and moments."""
+        # PyTorch's default Optimizer.load_state_dict casts all floating-point state tensors
+        # to param.dtype, which would silently downcast FP32 master_params / moments to bfloat16
+        # when model weights are stored in bfloat16 (WS11).
+        saved_muon_fp32: dict[Tensor, dict[str, Tensor]] = {}
+        id_to_param: dict[int, tuple[Tensor, str]] = {}
+        idx = 0
+        for group in self.param_groups:
+            kind = group.get("kind", "")
+            for p in group["params"]:
+                id_to_param[idx] = (p, kind)
+                idx += 1
+        raw_state = state_dict.get("state", {})
+        for pid, st in raw_state.items():
+            if pid in id_to_param:
+                p, kind = id_to_param[pid]
+                if kind == "muon":
+                    fp32_fields = {
+                        k: v for k, v in st.items()
+                        if isinstance(v, torch.Tensor) and v.dtype == torch.float32
+                    }
+                    if fp32_fields:
+                        saved_muon_fp32[p] = fp32_fields
+        super().load_state_dict(state_dict)
+        for p, fp32_fields in saved_muon_fp32.items():
+            if p in self.state:
+                for k, orig_t in fp32_fields.items():
+                    self.state[p][k] = orig_t.detach().to(device=p.device, dtype=torch.float32)
+        # Drop unused master_params when loading a BF16-weight checkpoint into an FP32-weight model
+        for group in self.param_groups:
+            if group.get("kind") == "muon" and group["params"]:
+                p0 = group["params"][0]
+                if p0.dtype == torch.float32 and p0 in self.state and "master_params" in self.state[p0]:
+                    del self.state[p0]["master_params"]
+
     def _ensure_state_initialized(self, rank: int, world_size: int) -> None:
         """Ensure all AdamW and Muon state tensors exist with exact sharded shapes."""
         for group in self.param_groups:
@@ -340,14 +444,18 @@ class MuonAdamW(torch.optim.Optimizer):
             elif kind == 'muon':
                 params = group['params']
                 p0 = params[0]
-                shape, device, dtype = p0.shape, p0.device, p0.dtype
+                shape, device = p0.shape, p0.device
+                use_master = p0.dtype != torch.float32
+                state_dtype = torch.float32 if use_master else p0.dtype
                 chunk_size = len(params) if world_size == 1 else (len(params) + world_size - 1) // world_size
                 state = self.state[p0]
                 if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros(chunk_size, *shape, dtype=dtype, device=device)
+                    state["momentum_buffer"] = torch.zeros(chunk_size, *shape, dtype=state_dtype, device=device)
                 if "second_momentum_buffer" not in state:
                     state_shape = (chunk_size, shape[-2], 1) if shape[-2] >= shape[-1] else (chunk_size, 1, shape[-1])
-                    state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
+                    state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=state_dtype, device=device)
+                if use_master and "master_params" not in state:
+                    state["master_params"] = self._init_muon_master_params(params, rank, world_size)
             else:
                 raise ValueError(f"Unknown optimizer kind: {kind}")
 
@@ -409,6 +517,23 @@ class MuonAdamW(torch.optim.Optimizer):
                 chunk_size = k if world_size == 1 else (k + world_size - 1) // world_size
                 padded_num_params = chunk_size * world_size
                 red_dim = -1 if shape[-2] >= shape[-1] else -2
+                bf16_rs = self._use_tpu_bf16_muon_reduce_scatter() and world_size > 1
+                has_master = params[0].dtype != torch.float32
+                param_dtype = params[0].dtype
+                bkt_layout = self._get_muon_bucket_layout(k, world_size)
+                if bkt_layout is not None:
+                    bucket_size, num_buckets, bucket_chunk_size = bkt_layout
+                    # Reverse layer order so later layers' reduce_scatter can launch first during backward
+                    buckets = tuple(
+                        (
+                            p_indices[(num_buckets - 1 - b) * bucket_size:(num_buckets - b) * bucket_size],
+                            b * bucket_chunk_size,
+                            bucket_chunk_size,
+                        )
+                        for b in range(num_buckets)
+                    )
+                else:
+                    buckets = None
                 specs.append(dict(
                     kind='muon',
                     g_idx=g_idx,
@@ -420,8 +545,12 @@ class MuonAdamW(torch.optim.Optimizer):
                     shape=shape,
                     ns_steps=int(group['ns_steps']),
                     red_dim=red_dim,
+                    bf16_reduce_scatter=bf16_rs,
+                    has_master_params=has_master,
+                    param_dtype=param_dtype,
+                    buckets=buckets,
                 ))
-                s_idx += 2
+                s_idx += 3 if has_master else 2
             else:
                 raise ValueError(f"Unknown optimizer kind: {kind}")
         return specs
@@ -445,6 +574,8 @@ class MuonAdamW(torch.optim.Optimizer):
                 st = self.state[params[0]]
                 flat_states.append(st['momentum_buffer'])
                 flat_states.append(st['second_momentum_buffer'])
+                if params[0].dtype != torch.float32:
+                    flat_states.append(st['master_params'])
         if world_size > 1:
             if self._rank_t is None:
                 self._rank_t = torch.tensor([rank], dtype=torch.int64, device=self._scalar_device)
@@ -485,25 +616,42 @@ class MuonAdamW(torch.optim.Optimizer):
                         group_reduced.append(funcol.reduce_scatter_tensor(g, "avg", scatter_dim=0, group=pg))
                 reduced_grads.append(group_reduced)
             else:
-                p_indices = spec['p_indices']
-                k = spec['k']
-                padded_n = spec['padded_num_params']
-                grad_stack = torch.stack([flat_grads[i] for i in p_indices])
-                if world_size == 1:
-                    reduced_grads.append(grad_stack)
-                else:
-                    if k < padded_n:
-                        pad_g = torch.zeros(
-                            (padded_n - k, *spec['shape']),
-                            dtype=grad_stack.dtype,
-                            device=grad_stack.device,
+                bf16_rs = spec.get('bf16_reduce_scatter', False) and world_size > 1
+                buckets = spec.get('buckets')
+                if buckets is not None:
+                    bucket_reds = []
+                    for b_indices, _mom_off, _b_chunk in buckets:
+                        b_stack = torch.stack([
+                            flat_grads[i].to(torch.bfloat16) if bf16_rs else flat_grads[i]
+                            for i in b_indices
+                        ])
+                        bucket_reds.append(
+                            funcol.reduce_scatter_tensor(b_stack, "avg", scatter_dim=0, group=pg)
                         )
-                        stacked_grads = torch.cat([grad_stack, pad_g], dim=0)
+                    reduced_grads.append(bucket_reds)
+                else:
+                    p_indices = spec['p_indices']
+                    k = spec['k']
+                    padded_n = spec['padded_num_params']
+                    grad_stack = torch.stack([
+                        flat_grads[i].to(torch.bfloat16) if bf16_rs else flat_grads[i]
+                        for i in p_indices
+                    ])
+                    if world_size == 1:
+                        reduced_grads.append(grad_stack)
                     else:
-                        stacked_grads = grad_stack
-                    reduced_grads.append(
-                        funcol.reduce_scatter_tensor(stacked_grads, "avg", scatter_dim=0, group=pg)
-                    )
+                        if k < padded_n:
+                            pad_g = torch.zeros(
+                                (padded_n - k, *spec['shape']),
+                                dtype=grad_stack.dtype,
+                                device=grad_stack.device,
+                            )
+                            stacked_grads = torch.cat([grad_stack, pad_g], dim=0)
+                        else:
+                            stacked_grads = grad_stack
+                        reduced_grads.append(
+                            funcol.reduce_scatter_tensor(stacked_grads, "avg", scatter_dim=0, group=pg)
+                        )
 
         # Phase 2: Compute all AdamW & Muon updates and issue all all_gather_tensor ops
         writebacks: list[tuple[list[Tensor] | Tensor, Tensor, bool]] = []
@@ -523,41 +671,80 @@ class MuonAdamW(torch.optim.Optimizer):
                         p_full = funcol.all_gather_tensor(p_slice_new, gather_dim=0, group=pg)
                         writebacks.append((p, p_full, False))
             else:
-                p_indices = spec['p_indices']
                 s_idx = spec['s_idx']
-                k = spec['k']
-                chunk_size = spec['chunk_size']
-                padded_n = spec['padded_num_params']
                 shape = spec['shape']
                 hp = hparams_dev[g_idx, :4]
-                group_params = [flat_params[i] for i in p_indices]
                 mom_buf = flat_states[s_idx]
                 sec_mom_buf = flat_states[s_idx + 1]
+                has_master = spec.get('has_master_params', False)
+                param_dtype = spec.get('param_dtype', mom_buf.dtype)
+                master_params = flat_states[s_idx + 2] if has_master else None
+                buckets = spec.get('buckets')
 
-                param_stack = torch.stack(group_params)
-                if world_size == 1:
-                    stacked_owned = param_stack
+                if buckets is not None:
+                    for (b_indices, mom_off, b_chunk), b_red in zip(buckets, red):
+                        b_params = [flat_params[i] for i in b_indices]
+                        b_red_fp = b_red.to(mom_buf.dtype) if b_red.dtype != mom_buf.dtype else b_red
+                        if has_master:
+                            b_master = master_params[mom_off:mom_off + b_chunk]
+                            b_updated_master = _muon_step_impl(
+                                b_red_fp, b_master,
+                                mom_buf[mom_off:mom_off + b_chunk],
+                                sec_mom_buf[mom_off:mom_off + b_chunk],
+                                hp, spec['ns_steps'], spec['red_dim'],
+                            )
+                            b_updated = b_updated_master.to(param_dtype)
+                        else:
+                            b_param_stack = torch.stack(b_params)
+                            b_owned = b_param_stack.view(world_size, b_chunk, *shape).index_select(0, rank_t).squeeze(0)
+                            b_updated = _muon_step_impl(
+                                b_red_fp, b_owned,
+                                mom_buf[mom_off:mom_off + b_chunk],
+                                sec_mom_buf[mom_off:mom_off + b_chunk],
+                                hp, spec['ns_steps'], spec['red_dim'],
+                            )
+                        b_out = funcol.all_gather_tensor(b_updated, gather_dim=0, group=pg)
+                        writebacks.append((b_params, b_out, True))
                 else:
-                    if k < padded_n:
-                        pad_p = torch.zeros(
-                            (padded_n - k, *shape),
-                            dtype=param_stack.dtype,
-                            device=param_stack.device,
+                    p_indices = spec['p_indices']
+                    k = spec['k']
+                    chunk_size = spec['chunk_size']
+                    padded_n = spec['padded_num_params']
+                    group_params = [flat_params[i] for i in p_indices]
+                    red_fp = red.to(mom_buf.dtype) if red.dtype != mom_buf.dtype else red
+
+                    if has_master:
+                        # WS11: Update sharded FP32 master_params in-place, then cast once to BF16 before all_gather.
+                        updated_master = _muon_step_impl(
+                            red_fp, master_params, mom_buf, sec_mom_buf,
+                            hp, spec['ns_steps'], spec['red_dim'],
                         )
-                        stacked_params_in = torch.cat([param_stack, pad_p], dim=0)
+                        updated_owned = updated_master.to(param_dtype)
                     else:
-                        stacked_params_in = param_stack
-                    stacked_owned = stacked_params_in.view(world_size, chunk_size, *shape).index_select(0, rank_t).squeeze(0)
+                        param_stack = torch.stack(group_params)
+                        if world_size == 1:
+                            stacked_owned = param_stack
+                        else:
+                            if k < padded_n:
+                                pad_p = torch.zeros(
+                                    (padded_n - k, *shape),
+                                    dtype=param_stack.dtype,
+                                    device=param_stack.device,
+                                )
+                                stacked_params_in = torch.cat([param_stack, pad_p], dim=0)
+                            else:
+                                stacked_params_in = param_stack
+                            stacked_owned = stacked_params_in.view(world_size, chunk_size, *shape).index_select(0, rank_t).squeeze(0)
 
-                updated_owned = _muon_step_impl(
-                    red, stacked_owned, mom_buf, sec_mom_buf,
-                    hp, spec['ns_steps'], spec['red_dim'],
-                )
-                if world_size == 1:
-                    writebacks.append((group_params, updated_owned, True))
-                else:
-                    stacked_params_out = funcol.all_gather_tensor(updated_owned, gather_dim=0, group=pg)
-                    writebacks.append((group_params, stacked_params_out[:k], True))
+                        updated_owned = _muon_step_impl(
+                            red_fp, stacked_owned, mom_buf, sec_mom_buf,
+                            hp, spec['ns_steps'], spec['red_dim'],
+                        )
+                    if world_size == 1:
+                        writebacks.append((group_params, updated_owned, True))
+                    else:
+                        stacked_params_out = funcol.all_gather_tensor(updated_owned, gather_dim=0, group=pg)
+                        writebacks.append((group_params, stacked_params_out[:k], True))
 
         # Phase 3: Write back all gathered / updated parameters in place
         for dst, src, is_muon_stack in writebacks:
@@ -568,7 +755,14 @@ class MuonAdamW(torch.optim.Optimizer):
                 dst.copy_(src)
 
     def _get_or_build_compiled_tpu_step(self, world_size: int):
-        cached = self._compiled_tpu_steps.get(world_size)
+        muon_dtypes = tuple(g['params'][0].dtype for g in self.param_groups if g['kind'] == 'muon' and g['params'])
+        cache_key = (
+            world_size,
+            self._use_tpu_bf16_muon_reduce_scatter(),
+            self._get_tpu_muon_bucket_size(),
+            muon_dtypes,
+        )
+        cached = self._compiled_tpu_steps.get(cache_key)
         if cached is not None:
             return cached
         specs = self._build_tpu_step_spec(world_size)
@@ -582,14 +776,14 @@ class MuonAdamW(torch.optim.Optimizer):
         if world_size > 1:
             _step_fn = _spmd_safe_decorator(_step_fn)
         compiled = torch.compile(_step_fn, backend="tpu", dynamic=False, fullgraph=True)
-        self._compiled_tpu_steps[world_size] = (compiled, specs)
+        self._compiled_tpu_steps[cache_key] = (compiled, specs)
         return compiled, specs
 
-    def _reduce_adamw(self, group: dict, world_size: int) -> dict:
+    def _reduce_adamw(self, group: dict, world_size: int, grads: dict[Tensor, Tensor] | None = None) -> dict:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
         param_infos = {}
         for p in group['params']:
-            grad = p.grad
+            grad = grads[p] if grads is not None else p.grad
             if world_size == 1:
                 # Single rank: no communication, update the full param in place
                 param_infos[p] = dict(future=None, grad_slice=grad, is_small=True)
@@ -606,29 +800,31 @@ class MuonAdamW(torch.optim.Optimizer):
                 param_infos[p] = dict(future=future, grad_slice=grad_slice, is_small=False)
         return dict(param_infos=param_infos)
 
-    def _reduce_muon(self, group: dict, world_size: int) -> dict:
+    def _reduce_muon(self, group: dict, world_size: int, grads: dict[Tensor, Tensor] | None = None) -> dict:
         """Launch async reduce op for Muon group. Returns info dict."""
         params = group['params']
+        grad_list = [grads[p] if grads is not None else p.grad for p in params]
         if world_size == 1:
             # Single rank: this rank owns all params, the stacked grads are the "chunk"
-            grad_chunk = torch.stack([p.grad for p in params])
+            grad_chunk = torch.stack(grad_list)
             return dict(future=None, grad_chunk=grad_chunk, stacked_grads=None, chunk_size=len(params))
         chunk_size = (len(params) + world_size - 1) // world_size
         padded_num_params = chunk_size * world_size
         p = params[0]
-        shape, device, dtype = p.shape, p.device, p.dtype
+        shape, device = p.shape, p.device
+        grad_dtype = grad_list[0].dtype
 
         # Stack grads; avoid redundant second allocation + copy when already evenly divisible by world_size
-        grad_stack = torch.stack([p.grad for p in params])
+        grad_stack = torch.stack(grad_list)
         if len(params) == padded_num_params:
             stacked_grads = grad_stack
         else:
-            stacked_grads = torch.empty(padded_num_params, *shape, dtype=dtype, device=device)
+            stacked_grads = torch.empty(padded_num_params, *shape, dtype=grad_dtype, device=device)
             stacked_grads[:len(params)].copy_(grad_stack)
             stacked_grads[len(params):].zero_()
 
         # Reduce_scatter to get this rank's chunk
-        grad_chunk = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
+        grad_chunk = torch.empty(chunk_size, *shape, dtype=grad_dtype, device=device)
         future = dist.reduce_scatter_tensor(grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True)
 
         return dict(future=future, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
@@ -679,24 +875,40 @@ class MuonAdamW(torch.optim.Optimizer):
         num_owned = min(chunk_size, max(0, len(params) - start_idx))
 
         # Get or create group-level state
+        use_master = dtype != torch.float32
+        state_dtype = torch.float32 if use_master else dtype
         state = self.state[p]
         if "momentum_buffer" not in state:
-            state["momentum_buffer"] = torch.zeros(chunk_size, *shape, dtype=dtype, device=device)
+            state["momentum_buffer"] = torch.zeros(chunk_size, *shape, dtype=state_dtype, device=device)
         if "second_momentum_buffer" not in state:
             state_shape = (chunk_size, shape[-2], 1) if shape[-2] >= shape[-1] else (chunk_size, 1, shape[-1])
-            state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
+            state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=state_dtype, device=device)
+        if use_master and "master_params" not in state:
+            master = torch.zeros(chunk_size, *shape, dtype=torch.float32, device=device)
+            for i in range(num_owned):
+                master[i].copy_(params[start_idx + i].detach().to(dtype=torch.float32))
+            state["master_params"] = master
         red_dim = -1 if shape[-2] >= shape[-1] else -2
 
         stacked_owned = None
         if num_owned > 0:
-            owned_params = [params[start_idx + i] for i in range(num_owned)]
-            stacked_owned = torch.stack(owned_params)
+            if use_master:
+                g_owned = grad_chunk[:num_owned].to(dtype=torch.float32)
+                muon_step_fused(
+                    g_owned, state["master_params"][:num_owned],
+                    state["momentum_buffer"][:num_owned], state["second_momentum_buffer"][:num_owned],
+                    hparams_t, group["ns_steps"], red_dim,
+                )
+                stacked_owned = state["master_params"][:num_owned].to(dtype=dtype)
+            else:
+                owned_params = [params[start_idx + i] for i in range(num_owned)]
+                stacked_owned = torch.stack(owned_params)
 
-            muon_step_fused(
-                grad_chunk[:num_owned], stacked_owned,
-                state["momentum_buffer"][:num_owned], state["second_momentum_buffer"][:num_owned],
-                hparams_t, group["ns_steps"], red_dim,
-            )
+                muon_step_fused(
+                    grad_chunk[:num_owned].to(dtype=dtype), stacked_owned,
+                    state["momentum_buffer"][:num_owned], state["second_momentum_buffer"][:num_owned],
+                    hparams_t, group["ns_steps"], red_dim,
+                )
 
         if info['stacked_grads'] is None:
             # Single rank: no gather needed, the updated stack maps directly onto the params
@@ -712,8 +924,10 @@ class MuonAdamW(torch.optim.Optimizer):
                 updated_params[:num_owned].copy_(stacked_owned)
             updated_params[num_owned:].zero_()
 
-        # Reuse stacked_grads buffer for all_gather output
+        # Reuse stacked_grads buffer for all_gather output when dtype matches; otherwise allocate in param dtype
         stacked_params = info["stacked_grads"]
+        if stacked_params.dtype != dtype:
+            stacked_params = torch.empty(stacked_params.shape, dtype=dtype, device=device)
         future = dist.all_gather_into_tensor(stacked_params, updated_params, async_op=True)
         gather_list.append(dict(future=future, stacked_params=stacked_params, params=params))
 
@@ -732,7 +946,7 @@ class MuonAdamW(torch.optim.Optimizer):
                         dst.copy_(src)
 
     @torch.no_grad()
-    def step(self):
+    def step(self, grads: dict[Tensor, Tensor] | None = None):
         # On a single rank (no multi-rank process group), all communication is skipped
         if dist.is_available() and dist.is_initialized():
             rank = dist.get_rank()
@@ -743,7 +957,7 @@ class MuonAdamW(torch.optim.Optimizer):
 
         if self._use_compiled_tpu_step():
             flat_params, flat_states, rank_t = self.get_tpu_step_flat_tensors(rank, world_size)
-            flat_grads = tuple(p.grad for p in flat_params)
+            flat_grads = tuple(grads[p] if grads is not None else p.grad for p in flat_params)
             hparams_dev = self._pack_hparams(increment_adamw_steps=True)
             compiled_step, _specs = self._get_or_build_compiled_tpu_step(world_size)
             compiled_step(flat_params, flat_grads, flat_states, hparams_dev, rank_t)
@@ -756,9 +970,9 @@ class MuonAdamW(torch.optim.Optimizer):
         reduce_infos: list[dict] = []
         for group in self.param_groups:
             if group['kind'] == 'adamw':
-                reduce_infos.append(self._reduce_adamw(group, world_size))
+                reduce_infos.append(self._reduce_adamw(group, world_size, grads=grads))
             elif group['kind'] == 'muon':
-                reduce_infos.append(self._reduce_muon(group, world_size))
+                reduce_infos.append(self._reduce_muon(group, world_size, grads=grads))
             else:
                 raise ValueError(f"Unknown optimizer kind: {group['kind']}")
 

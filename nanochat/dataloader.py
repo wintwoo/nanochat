@@ -16,6 +16,9 @@ Fallback to the original if you have very limited data AND long documents:
 https://github.com/karpathy/nanochat/blob/3c3a3d7/nanochat/dataloader.py#L78-L117
 """
 
+import os
+import queue
+import threading
 import torch
 import pyarrow.parquet as pq
 
@@ -109,15 +112,27 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             doc_buffer.append(tokens)
 
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
-    # This gives us contiguous views and a single HtoD transfer
+    # This gives us contiguous views and a single HtoD transfer on CUDA.
     device_type = device.type if isinstance(device, torch.device) else str(device)
     use_cuda = device_type.startswith("cuda")
+    use_tpu = device_type == "tpu"
+    use_tpu_async = (
+        use_tpu
+        and os.environ.get("NANOCHAT_TPU_ASYNC_DATALOADER", "0").strip().lower() not in ("0", "false", "no", "off")
+    )
     row_buffer = torch.empty((B, row_capacity), dtype=torch.long) # for building rows without creating Python lists
-    cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=use_cuda) # staging area (CPU)
-    cpu_inputs = cpu_buffer[:B * T].view(B, T) # a few views into these buffers just for convenience
-    cpu_targets = cpu_buffer[B * T:].view(B, T)
+    if use_tpu:
+        # Allocate separate zero-storage-offset CPU tensors on TPU so .to(device="tpu")
+        # transfers directly with zero eager tt_jit_execute_as_strided view launches.
+        cpu_buffer = None
+        cpu_inputs = torch.empty((B, T), dtype=torch.long)
+        cpu_targets = torch.empty((B, T), dtype=torch.long)
+    else:
+        cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=use_cuda) # staging area (CPU)
+        cpu_inputs = cpu_buffer[:B * T].view(B, T) # a few views into these buffers just for convenience
+        cpu_targets = cpu_buffer[B * T:].view(B, T)
 
-    while True:
+    def _pack_next_cpu_batch():
         for row_idx in range(B):
             pos = 0
             while pos < row_capacity:
@@ -148,16 +163,63 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
                     pos += remaining
 
-        # Copy to pinned CPU buffer, then single HtoD transfer
+        # Copy to contiguous CPU buffers
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
-
         state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
+        return state_dict
 
-        # Single contiguous HtoD transfer into a fresh device buffer per batch
-        dev_buffer = cpu_buffer.to(device=device, non_blocking=use_cuda)
-        inputs = dev_buffer[:B * T].view(B, T)
-        targets = dev_buffer[B * T:].view(B, T)
+    if use_tpu_async:
+        # WS9: Run CPU parquet reading, BPE tokenization, and best-fit packing on a background
+        # thread to eliminate cross-rank host jitter / barrier-cores skew, and transfer pre-sliced
+        # contiguous (B, T) inputs & targets directly to TPU to avoid eager tt_jit_execute_as_strided.
+        prefetch_depth = max(2, int(os.environ.get("NANOCHAT_TPU_PREFETCH_BATCHES", "8")))
+        q: queue.Queue = queue.Queue(maxsize=prefetch_depth)
+        stop_event = threading.Event()
+        _SENTINEL = object()
+
+        def _producer():
+            try:
+                while not stop_event.is_set():
+                    state_dict = _pack_next_cpu_batch()
+                    item = (cpu_inputs.clone(), cpu_targets.clone(), state_dict)
+                    while not stop_event.is_set():
+                        try:
+                            q.put(item, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+            except BaseException as exc:
+                q.put((_SENTINEL, exc, None))
+
+        worker = threading.Thread(target=_producer, daemon=True)
+        worker.start()
+        try:
+            while True:
+                c_in, c_tgt, state_dict = q.get()
+                if c_in is _SENTINEL:
+                    raise c_tgt
+                yield c_in.to(device=device), c_tgt.to(device=device), state_dict
+        finally:
+            stop_event.set()
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+            worker.join(timeout=1.0)
+        return
+
+    while True:
+        state_dict = _pack_next_cpu_batch()
+        if use_tpu:
+            # Transfer pre-sliced contiguous (B, T) tensors directly to avoid eager TPU as_strided
+            inputs = cpu_inputs.to(device=device)
+            targets = cpu_targets.to(device=device)
+        else:
+            # Single contiguous HtoD transfer into a fresh device buffer per batch
+            dev_buffer = cpu_buffer.to(device=device, non_blocking=use_cuda)
+            inputs = dev_buffer[:B * T].view(B, T)
+            targets = dev_buffer[B * T:].view(B, T)
         yield inputs, targets, state_dict
 
 def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):

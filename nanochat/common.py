@@ -85,6 +85,14 @@ def tpu_paged_attention_enabled() -> bool:
     val = os.environ.get("NANOCHAT_TPU_PAGED_ATTENTION", "1").strip().lower()
     return val not in ("0", "false", "no", "off")
 
+def tpu_bf16_weights_enabled(device_type: str | None = None) -> bool:
+    """Feature flag controlling BF16 transformer matrix weights with sharded FP32 master weights on TPU (WS11)."""
+    is_tpu = (device_type == "tpu") if device_type is not None else _is_tpu_available()
+    if not is_tpu or COMPUTE_DTYPE != torch.bfloat16:
+        return False
+    val = os.environ.get("NANOCHAT_TPU_BF16_WEIGHTS", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
 def create_tpu_profiler(run_dir: str, worker_rank: str | None = None):
     """Create a torch.profiler.profile context configured for Cloud TPU XProf XPlane capture."""
     os.makedirs(run_dir, exist_ok=True)
