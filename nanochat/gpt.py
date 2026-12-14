@@ -23,7 +23,12 @@ from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE, tpu_bf16_weigh
 from nanochat.optim import MuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
-from nanochat.flash_attention import flash_attn, tpu_paged_kvcache_step, tpu_static_kvcache_step
+from nanochat.flash_attention import (
+    flash_attn,
+    tpu_paged_kvcache_step,
+    tpu_static_kvcache_step,
+    warmup_tpu_causal_attn_ops,
+)
 from nanochat.chunked_ce import (
     chunked_linear_cross_entropy,
     get_chunked_ce_size,
@@ -212,6 +217,7 @@ class GPT(nn.Module):
         })
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
         warmup_tpu_chunked_ce_ops()
+        warmup_tpu_causal_attn_ops()
         # Per-layer learnable scalars (inspired by modded-nanogpt)
         # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
         # x0_lambdas: blends initial embedding back in at each layer (init 0.0 = disabled)

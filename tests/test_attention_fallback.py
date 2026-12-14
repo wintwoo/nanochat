@@ -17,14 +17,22 @@ import torch
 import pytest
 import nanochat.flash_attention as fa_module
 from nanochat.common import _is_tpu_available
-from nanochat.flash_attention import flash_attn, HAS_FA3, HAS_SPLASH, HAS_PAGED_ATTN
+from nanochat.flash_attention import (
+    flash_attn,
+    HAS_FA3,
+    HAS_SPLASH,
+    HAS_PAGED_ATTN,
+    HAS_TPU_CAUSAL_ATTN,
+    warmup_tpu_causal_attn_ops,
+)
 from nanochat.engine import KVCache
 
 
 def set_impl(impl):
-    """Set the implementation override ('fa3', 'splash', 'sdpa', or None for auto) and re-resolve flags."""
+    """Set the implementation override ('fa3', 'pallas', 'splash', 'sdpa', or None for auto) and re-resolve flags."""
     fa_module._override_impl = impl
     fa_module.USE_FA3 = fa_module._resolve_use_fa3()
+    fa_module.USE_TPU_CAUSAL_ATTN = fa_module._resolve_use_tpu_causal_attn()
     fa_module.USE_SPLASH = fa_module._resolve_use_splash()
 
 
@@ -533,6 +541,117 @@ class TestTPUPagedVsStaticKVCache:
             assert_close(yp.float(), ys.float(), f"paged_vs_static_step{idx}_H{H}_Hkv{H_kv}_w{window}", atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.skipif(not HAS_TPU_CAUSAL_ATTN, reason="TPU Pallas causal attention required")
+class TestTPUCausalPallas:
+    """Compare custom TPU Pallas causal attention (WS13) against SDPA/Splash in bfloat16."""
+
+    DEVICE = "tpu"
+    DTYPE = torch.bfloat16
+
+    @pytest.mark.parametrize("B,T,H,rmsnorm", [
+        (2, 128, 6, False),
+        (2, 256, 6, False),
+        (2, 512, 5, False),
+        (2, 1024, 6, False),
+        (1, 2048, 12, True),
+    ])
+    def test_compiled_backward_matches_reference(self, B, T, H, rmsnorm):
+        D = 128
+        torch.manual_seed(100 + T + H)
+        q_data = torch.randn(B, T, H, D, dtype=self.DTYPE)
+        k_data = torch.randn(B, T, H, D, dtype=self.DTYPE)
+        if rmsnorm:
+            q_data = torch.nn.functional.rms_norm(q_data, (D,)) * 1.2
+            k_data = torch.nn.functional.rms_norm(k_data, (D,)) * 1.2
+        q_data = q_data.to(self.DEVICE)
+        k_data = k_data.to(self.DEVICE)
+        v_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        g_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        wsize = (T, 0) if T % 256 == 0 else (-1, -1)
+        warmup_tpu_causal_attn_ops()
+
+        def run_compiled(impl):
+            set_impl(impl)
+            torch._dynamo.reset()
+            fn = torch.compile(
+                lambda q_, k_, v_: flash_attn.flash_attn_func(q_, k_, v_, causal=True, window_size=wsize),
+                backend="tpu",
+                dynamic=False,
+                fullgraph=True,
+            )
+            q = q_data.clone().detach().requires_grad_(True)
+            k = k_data.clone().detach().requires_grad_(True)
+            v = v_data.clone().detach().requires_grad_(True)
+            y = fn(q, k, v)
+            y.backward(g_data)
+            torch.accelerator.synchronize()
+            return y.detach(), q.grad.detach(), k.grad.detach(), v.grad.detach()
+
+        y_p, dq_p, dk_p, dv_p = run_compiled("pallas")
+        ref_impl = "splash" if (HAS_SPLASH and T >= 1024) else "sdpa"
+        y_r, dq_r, dk_r, dv_r = run_compiled(ref_impl)
+        set_impl(None)
+
+        assert y_p.dtype == self.DTYPE and dq_p.dtype == self.DTYPE
+        assert dk_p.dtype == self.DTYPE and dv_p.dtype == self.DTYPE
+        assert_close(y_p.float(), y_r.float(), f"pallas_y_T{T}_H{H}", atol=2e-2, rtol=2e-2)
+        assert_close(dq_p.float(), dq_r.float(), f"pallas_dq_T{T}_H{H}", atol=5e-2, rtol=5e-2)
+        assert_close(dk_p.float(), dk_r.float(), f"pallas_dk_T{T}_H{H}", atol=5e-2, rtol=5e-2)
+        assert_close(dv_p.float(), dv_r.float(), f"pallas_dv_T{T}_H{H}", atol=5e-2, rtol=5e-2)
+
+    def test_no_grad_strict_causality_and_overflow_spike(self):
+        B, T, H, D = 1, 256, 4, 128
+        torch.manual_seed(77)
+        q = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        v = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        g = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        set_impl("pallas")
+        try:
+            with torch.no_grad():
+                y_ng = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(-1, -1))
+            assert y_ng.shape == (B, T, H, D) and y_ng.dtype == self.DTYPE and not y_ng.requires_grad
+
+            # Large upper-triangle logits (exp2 overflows to +inf before post-exp2 diagonal mask)
+            q_hi = q.clone()
+            k_hi = k.clone()
+            q_hi[:, : T // 2] = 100.0
+            k_hi[:, T // 2 :] = 100.0
+            q_hi.requires_grad_(True)
+            k_hi.requires_grad_(True)
+            v_hi = v.clone().requires_grad_(True)
+            y_hi = flash_attn.flash_attn_func(q_hi, k_hi, v_hi, causal=True, window_size=(-1, -1))
+            y_hi.backward(g)
+            torch.accelerator.synchronize()
+            for t in (y_hi, q_hi.grad, k_hi.grad, v_hi.grad):
+                assert torch.isfinite(t).all()
+
+            # Zero causal leak when perturbing future keys/values
+            k2 = k.clone()
+            v2 = v.clone()
+            k2[:, T // 2 :] = -500.0
+            v2[:, T // 2 :] = 500.0
+            with torch.no_grad():
+                y1 = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(-1, -1))
+                y2 = flash_attn.flash_attn_func(q, k2, v2, causal=True, window_size=(-1, -1))
+            torch.accelerator.synchronize()
+            assert torch.equal(y1[:, : T // 2], y2[:, : T // 2])
+        finally:
+            set_impl(None)
+
+    def test_eligibility_guards(self):
+        set_impl(None)
+        q = torch.empty(1, 256, 6, 128, dtype=self.DTYPE, device="tpu")
+        assert fa_module._can_use_tpu_causal_attn(q, q, q, True, (-1, 0))
+        assert fa_module._can_use_tpu_causal_attn(q, q, q, True, (256, 0))
+        assert not fa_module._can_use_tpu_causal_attn(q, q, q, False, (-1, 0))
+        assert not fa_module._can_use_tpu_causal_attn(q, q, q, True, (128, 0))
+        assert not fa_module._can_use_tpu_causal_attn(q, torch.empty(1, 256, 2, 128, dtype=self.DTYPE, device="tpu"), torch.empty(1, 256, 2, 128, dtype=self.DTYPE, device="tpu"), True, (-1, 0))
+        assert not fa_module._can_use_tpu_causal_attn(torch.empty(1, 256, 6, 64, dtype=self.DTYPE, device="tpu"), torch.empty(1, 256, 6, 64, dtype=self.DTYPE, device="tpu"), torch.empty(1, 256, 6, 64, dtype=self.DTYPE, device="tpu"), True, (-1, 0))
+        assert not fa_module._can_use_tpu_causal_attn(torch.empty(1, 64, 6, 128, dtype=self.DTYPE, device="tpu"), torch.empty(1, 64, 6, 128, dtype=self.DTYPE, device="tpu"), torch.empty(1, 64, 6, 128, dtype=self.DTYPE, device="tpu"), True, (-1, 0))
+        assert not fa_module._can_use_tpu_causal_attn(q.float(), q.float(), q.float(), True, (-1, 0))
+
+
 # =============================================================================
 # Override mechanism tests
 # =============================================================================
@@ -544,7 +663,17 @@ class TestOverrideMechanism:
         """Test that override='fa3' uses FA3."""
         set_impl('fa3')
         assert fa_module.USE_FA3 == True
+        assert fa_module.USE_TPU_CAUSAL_ATTN == False
         assert fa_module.USE_SPLASH == False
+        set_impl(None)
+
+    @pytest.mark.skipif(not HAS_TPU_CAUSAL_ATTN, reason="TPU Pallas causal attention required")
+    def test_override_pallas(self):
+        """Test that override='pallas' uses custom TPU Pallas causal attention."""
+        set_impl('pallas')
+        assert fa_module.USE_TPU_CAUSAL_ATTN == True
+        assert fa_module.USE_SPLASH == False
+        assert fa_module.USE_FA3 == False
         set_impl(None)
 
     @pytest.mark.skipif(not HAS_SPLASH, reason="TPU Splash Attention required")
@@ -552,6 +681,7 @@ class TestOverrideMechanism:
         """Test that override='splash' uses TPU Splash Attention."""
         set_impl('splash')
         assert fa_module.USE_SPLASH == True
+        assert fa_module.USE_TPU_CAUSAL_ATTN == False
         assert fa_module.USE_FA3 == False
         set_impl(None)
 
@@ -559,6 +689,7 @@ class TestOverrideMechanism:
         """Test that override='sdpa' uses SDPA."""
         set_impl('sdpa')
         assert fa_module.USE_FA3 == False
+        assert fa_module.USE_TPU_CAUSAL_ATTN == False
         assert fa_module.USE_SPLASH == False
         set_impl(None)
 

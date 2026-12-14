@@ -75,6 +75,19 @@ def _check_tpu_paged_attention():
         return False
 
 
+def _check_tpu_causal_attn():
+    """Check whether JAX Pallas TPU + torch.tpu.pallas.jax_op are available for custom causal attn."""
+    if not _is_tpu_available():
+        return False
+    try:
+        import jax  # noqa: F401
+        from jax.experimental import pallas as pl  # noqa: F401
+        from jax.experimental.pallas import tpu as pltpu  # noqa: F401
+        return hasattr(torch.tpu, "pallas") and hasattr(torch.tpu.pallas, "jax_op")
+    except Exception:
+        return False
+
+
 _fa3 = _load_flash_attention_3()
 HAS_FA3 = _fa3 is not None
 
@@ -82,10 +95,11 @@ _splash_sdpa = _load_tpu_splash_sdpa()
 HAS_SPLASH = _splash_sdpa is not None
 
 HAS_PAGED_ATTN = _check_tpu_paged_attention()
+HAS_TPU_CAUSAL_ATTN = _check_tpu_causal_attn()
 
-# Override for testing/benchmarking: set to 'fa3', 'splash', 'sdpa', or None (auto)
+# Override for testing/benchmarking: set to 'fa3', 'pallas', 'splash', 'sdpa', or None (auto)
 _env_override = os.environ.get("NANOCHAT_ATTENTION_IMPL", "").strip().lower() or None
-_override_impl = _env_override if _env_override in ("fa3", "splash", "sdpa") else None
+_override_impl = _env_override if _env_override in ("fa3", "pallas", "splash", "sdpa") else None
 
 
 def _optional_int_env(name: str, default: int | None = None) -> int | None:
@@ -135,7 +149,7 @@ def _resolve_use_fa3():
     if _override_impl == 'fa3':
         assert HAS_FA3, "Cannot override to FA3: not available on this hardware"
         return True
-    if _override_impl in ('sdpa', 'splash'):
+    if _override_impl in ('sdpa', 'splash', 'pallas'):
         return False
     if HAS_FA3:
         # FA3 Hopper kernels only support bf16 and fp8; fp16/fp32 must use SDPA fallback
@@ -146,12 +160,28 @@ def _resolve_use_fa3():
     return False
 
 
+def _resolve_use_tpu_causal_attn():
+    """Decide whether to use the custom TPU Pallas causal attention kernel for full-context L layers."""
+    if _override_impl == 'pallas':
+        assert HAS_TPU_CAUSAL_ATTN, "Cannot override to pallas: torch.tpu.pallas.jax_op / JAX Pallas not available"
+        return True
+    if _override_impl in ('sdpa', 'fa3', 'splash'):
+        return False
+    if HAS_TPU_CAUSAL_ATTN:
+        enabled = _optional_bool_env("NANOCHAT_TPU_CAUSAL_ATTN", True)
+        if not enabled:
+            return False
+        from nanochat.common import COMPUTE_DTYPE
+        return COMPUTE_DTYPE == torch.bfloat16
+    return False
+
+
 def _resolve_use_splash():
     """Decide whether to use TPU Pallas Splash Attention for training."""
     if _override_impl == 'splash':
         assert HAS_SPLASH, "Cannot override to splash: torch.tpu.ops.splash_sdpa not available"
         return True
-    if _override_impl in ('sdpa', 'fa3'):
+    if _override_impl in ('sdpa', 'fa3', 'pallas'):
         return False
     if HAS_SPLASH:
         from nanochat.common import COMPUTE_DTYPE
@@ -160,6 +190,7 @@ def _resolve_use_splash():
 
 
 USE_FA3 = _resolve_use_fa3()
+USE_TPU_CAUSAL_ATTN = _resolve_use_tpu_causal_attn()
 USE_SPLASH = _resolve_use_splash()
 
 
@@ -323,6 +354,103 @@ def _get_tpu_kv_update_op():
 
     _TPU_KV_UPDATE_OP = _tpu_kv_cache_update
     return _TPU_KV_UPDATE_OP
+
+
+# =============================================================================
+# Custom TPU Pallas causal attention (full-context L layers, head_dim=128)
+# =============================================================================
+_TPU_CAUSAL_ATTN_FWD_OP = None
+_TPU_CAUSAL_ATTN_BWD_OP = None
+
+
+def warmup_tpu_causal_attn_ops():
+    """Register custom TPU Pallas causal attention jax_op wrappers outside torch.compile tracing."""
+    if HAS_TPU_CAUSAL_ATTN:
+        _get_tpu_causal_attn_ops()
+
+
+def _get_tpu_causal_attn_ops():
+    global _TPU_CAUSAL_ATTN_FWD_OP, _TPU_CAUSAL_ATTN_BWD_OP
+    if _TPU_CAUSAL_ATTN_FWD_OP is not None and _TPU_CAUSAL_ATTN_BWD_OP is not None:
+        return _TPU_CAUSAL_ATTN_FWD_OP, _TPU_CAUSAL_ATTN_BWD_OP
+    import jax
+    import jax.numpy as jnp
+    from nanochat.tpu_causal_attn import attn_bwd, attn_fwd
+
+    # Keep (B, T, H, D) <-> (B, H, T, D) transposes inside jax_op so OpenXLA avoids
+    # eager/PyTorch .contiguous() HBM round-trips and saves only (B, T, H, D) activations.
+    @torch.tpu.pallas.jax_op("nanochat::causal_attn_fwd")
+    def _tpu_causal_attn_fwd(
+        q: jax.Array, k: jax.Array, v: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        out, lse = attn_fwd(
+            jnp.transpose(q, (0, 2, 1, 3)),
+            jnp.transpose(k, (0, 2, 1, 3)),
+            jnp.transpose(v, (0, 2, 1, 3)),
+        )
+        return jnp.transpose(out, (0, 2, 1, 3)), lse
+
+    @torch.tpu.pallas.jax_op("nanochat::causal_attn_bwd")
+    def _tpu_causal_attn_bwd(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        out: jax.Array,
+        lse: jax.Array,
+        do: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        dq, dk, dv = attn_bwd(
+            jnp.transpose(q, (0, 2, 1, 3)),
+            jnp.transpose(k, (0, 2, 1, 3)),
+            jnp.transpose(v, (0, 2, 1, 3)),
+            jnp.transpose(out, (0, 2, 1, 3)),
+            lse,
+            jnp.transpose(do, (0, 2, 1, 3)),
+        )
+        return (
+            jnp.transpose(dq, (0, 2, 1, 3)),
+            jnp.transpose(dk, (0, 2, 1, 3)),
+            jnp.transpose(dv, (0, 2, 1, 3)),
+        )
+
+    _TPU_CAUSAL_ATTN_FWD_OP = _tpu_causal_attn_fwd
+    _TPU_CAUSAL_ATTN_BWD_OP = _tpu_causal_attn_bwd
+    return _TPU_CAUSAL_ATTN_FWD_OP, _TPU_CAUSAL_ATTN_BWD_OP
+
+
+class _TpuCausalAttnFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v):
+        fwd_op, _ = _get_tpu_causal_attn_ops()
+        qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+        out, lse = fwd_op(qc, kc, vc)
+        ctx.save_for_backward(qc, kc, vc, out, lse)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        q, k, v, out, lse = ctx.saved_tensors
+        _, bwd_op = _get_tpu_causal_attn_ops()
+        return bwd_op(q, k, v, out, lse, grad_out.contiguous())
+
+
+def _can_use_tpu_causal_attn(q, k, v, causal, window_size):
+    """Check runtime compatibility with the custom full-causal TPU Pallas attention kernel."""
+    if not USE_TPU_CAUSAL_ATTN or not HAS_TPU_CAUSAL_ATTN or not causal:
+        return False
+    if q.device.type != "tpu" or k.device.type != "tpu" or v.device.type != "tpu":
+        return False
+    if q.dtype != torch.bfloat16 or k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
+        return False
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        return False
+    B, Tq, Hq, D = q.shape
+    if k.shape != (B, Tq, Hq, D) or v.shape != (B, Tq, Hq, D):
+        return False
+    if D != 128 or Tq < 128 or Tq > 2048 or (Tq % 128) != 0:
+        return False
+    window = window_size[0]
+    return window < 0 or window >= Tq
 
 
 # =============================================================================
@@ -682,6 +810,9 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     """
     if USE_FA3:
         return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
+
+    if _can_use_tpu_causal_attn(q, k, v, causal, window_size):
+        return _TpuCausalAttnFn.apply(q, k, v)
 
     if _can_use_splash_for_tensors(q, k, v):
         return _splash_attention(q, k, v, causal=causal, window_size=window_size)

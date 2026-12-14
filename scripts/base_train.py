@@ -33,7 +33,7 @@ from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
-from nanochat.flash_attention import HAS_FA3, USE_FA3, USE_SPLASH
+from nanochat.flash_attention import HAS_FA3, USE_FA3, USE_SPLASH, USE_TPU_CAUSAL_ATTN
 from scripts.base_eval import evaluate_core
 print_banner()
 
@@ -113,6 +113,9 @@ wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", 
 using_fa3 = USE_FA3
 if using_fa3:
     print0("✓ Using Flash Attention 3: efficient, new and awesome.")
+elif USE_TPU_CAUSAL_ATTN and device_type == "tpu":
+    suffix = " (with Splash Attention fallback for sliding-window/other shapes)" if USE_SPLASH else ""
+    print0(f"✓ Using custom Pallas causal attention on TPU{suffix}.")
 elif USE_SPLASH and device_type == "tpu":
     print0("✓ Using Pallas Splash Attention (torch.tpu.ops.splash_sdpa) on TPU.")
 else:
