@@ -639,6 +639,48 @@ class TestTPUCausalPallas:
         finally:
             set_impl(None)
 
+    @pytest.mark.parametrize("layout", ["btd", "hybrid"])
+    @pytest.mark.parametrize("B,T,H", [(2, 256, 6), (1, 2048, 12), (1, 512, 16)])
+    def test_layout_modes_bitwise_parity(self, monkeypatch, layout, B, T, H):
+        """Native 3D BTD and hybrid layouts must be bitwise-identical to legacy BHTD."""
+        D = 128
+        torch.manual_seed(200 + T + H)
+        q_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        v_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        g_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        warmup_tpu_causal_attn_ops("bhtd")
+        warmup_tpu_causal_attn_ops(layout)
+
+        def run_layout(mode):
+            monkeypatch.setenv("NANOCHAT_TPU_CAUSAL_ATTN_LAYOUT", mode)
+            set_impl("pallas")
+            torch._dynamo.reset()
+            fn = torch.compile(
+                lambda q_, k_, v_: flash_attn.flash_attn_func(q_, k_, v_, causal=True, window_size=(-1, -1)),
+                backend="tpu",
+                dynamic=False,
+                fullgraph=True,
+            )
+            q = q_data.clone().detach().requires_grad_(True)
+            k = k_data.clone().detach().requires_grad_(True)
+            v = v_data.clone().detach().requires_grad_(True)
+            y = fn(q, k, v)
+            y.backward(g_data)
+            torch.accelerator.synchronize()
+            return y.detach(), q.grad.detach(), k.grad.detach(), v.grad.detach()
+
+        try:
+            y_ref, dq_ref, dk_ref, dv_ref = run_layout("bhtd")
+            y_new, dq_new, dk_new, dv_new = run_layout(layout)
+        finally:
+            set_impl(None)
+
+        assert torch.equal(y_new, y_ref), f"{layout} y differs from bhtd"
+        assert torch.equal(dq_new, dq_ref), f"{layout} dq differs from bhtd"
+        assert torch.equal(dk_new, dk_ref), f"{layout} dk differs from bhtd"
+        assert torch.equal(dv_new, dv_ref), f"{layout} dv differs from bhtd"
+
     def test_eligibility_guards(self):
         set_impl(None)
         q = torch.empty(1, 256, 6, 128, dtype=self.DTYPE, device="tpu")
@@ -700,6 +742,23 @@ class TestOverrideMechanism:
         if HAS_SPLASH:
             from nanochat.common import COMPUTE_DTYPE
             assert fa_module.USE_SPLASH == (COMPUTE_DTYPE == torch.bfloat16)
+
+    def test_tpu_causal_attn_layout_env(self, monkeypatch):
+        """Test NANOCHAT_TPU_CAUSAL_ATTN_LAYOUT parsing, auto dispatch, and validation."""
+        monkeypatch.delenv("NANOCHAT_TPU_CAUSAL_ATTN_LAYOUT", raising=False)
+        assert fa_module._get_tpu_causal_attn_layout() == "auto"
+        assert fa_module._get_tpu_causal_attn_layout(n_heads=6) == "btd"
+        assert fa_module._get_tpu_causal_attn_layout(n_heads=12) == "btd"
+        assert fa_module._get_tpu_causal_attn_layout(n_heads=16) == "bhtd"
+        for mode in ("auto", "btd", "hybrid", "bhtd", " BTD "):
+            monkeypatch.setenv("NANOCHAT_TPU_CAUSAL_ATTN_LAYOUT", mode)
+            expected = mode.strip().lower()
+            assert fa_module._get_tpu_causal_attn_layout() == expected
+            if expected != "auto":
+                assert fa_module._get_tpu_causal_attn_layout(n_heads=16) == expected
+        monkeypatch.setenv("NANOCHAT_TPU_CAUSAL_ATTN_LAYOUT", "invalid_layout")
+        with pytest.raises(ValueError, match="NANOCHAT_TPU_CAUSAL_ATTN_LAYOUT"):
+            fa_module._get_tpu_causal_attn_layout()
 
 
 if __name__ == "__main__":

@@ -359,78 +359,202 @@ def _get_tpu_kv_update_op():
 # =============================================================================
 # Custom TPU Pallas causal attention (full-context L layers, head_dim=128)
 # =============================================================================
-_TPU_CAUSAL_ATTN_FWD_OP = None
-_TPU_CAUSAL_ATTN_BWD_OP = None
+_TPU_CAUSAL_ATTN_VALID_LAYOUTS = ("auto", "btd", "hybrid", "bhtd")
+_TPU_CAUSAL_ATTN_CONCRETE_LAYOUTS = ("btd", "hybrid", "bhtd")
+_TPU_CAUSAL_ATTN_OPS: dict[str, tuple] = {}
 
 
-def warmup_tpu_causal_attn_ops():
+def _get_tpu_causal_attn_layout(n_heads: int | None = None) -> str:
+    """Resolve HBM layout mode for custom TPU Pallas causal attention.
+
+    - ``auto`` (default): selects ``btd`` when ``n_heads % 8 != 0`` (e.g. ``d12``
+      ``H=6``, ``d24`` ``H=12``, where 3D ``(B, T, H*D)`` eliminates XLA's 2-hop
+      attention-output retile and saves ``-18.2 / -41.1 ms`` on ``d24``) and
+      ``bhtd`` when ``n_heads % 8 == 0`` (e.g. ``d32`` ``H=16``, where 4D
+      ``(B, H, T, D)`` avoids strided-column DMA overhead on 32-layer models).
+    - ``btd``: native 3D ``(B, T, H*D)`` inputs & outputs.
+    - ``hybrid``: 4D ``(B, H, T, D)`` inputs + 3D ``(B, T, H*D)`` outputs.
+    - ``bhtd``: legacy 4D ``(B, H, T, D)`` inputs & outputs (WS13 baseline).
+    """
+    raw = os.environ.get("NANOCHAT_TPU_CAUSAL_ATTN_LAYOUT", "auto").strip().lower()
+    if not raw:
+        raw = "auto"
+    if raw not in _TPU_CAUSAL_ATTN_VALID_LAYOUTS:
+        raise ValueError(
+            f"Invalid NANOCHAT_TPU_CAUSAL_ATTN_LAYOUT={raw!r}; "
+            f"expected one of {_TPU_CAUSAL_ATTN_VALID_LAYOUTS}"
+        )
+    if raw == "auto":
+        if n_heads is None:
+            return "auto"
+        return "bhtd" if (n_heads % 8 == 0) else "btd"
+    return raw
+
+
+def warmup_tpu_causal_attn_ops(layout: str | None = None):
     """Register custom TPU Pallas causal attention jax_op wrappers outside torch.compile tracing."""
-    if HAS_TPU_CAUSAL_ATTN:
-        _get_tpu_causal_attn_ops()
+    if not HAS_TPU_CAUSAL_ATTN:
+        return
+    resolved = _get_tpu_causal_attn_layout() if layout is None else layout
+    if resolved == "auto":
+        _get_tpu_causal_attn_ops("btd")
+        _get_tpu_causal_attn_ops("bhtd")
+    else:
+        _get_tpu_causal_attn_ops(resolved)
 
 
-def _get_tpu_causal_attn_ops():
-    global _TPU_CAUSAL_ATTN_FWD_OP, _TPU_CAUSAL_ATTN_BWD_OP
-    if _TPU_CAUSAL_ATTN_FWD_OP is not None and _TPU_CAUSAL_ATTN_BWD_OP is not None:
-        return _TPU_CAUSAL_ATTN_FWD_OP, _TPU_CAUSAL_ATTN_BWD_OP
+def _get_tpu_causal_attn_ops(layout: str | None = None):
+    resolved = _get_tpu_causal_attn_layout() if layout is None else layout
+    if resolved == "auto":
+        resolved = "btd"
+    if resolved not in _TPU_CAUSAL_ATTN_CONCRETE_LAYOUTS:
+        raise ValueError(
+            f"Invalid layout={resolved!r}; expected one of {_TPU_CAUSAL_ATTN_CONCRETE_LAYOUTS}"
+        )
+    cached = _TPU_CAUSAL_ATTN_OPS.get(resolved)
+    if cached is not None:
+        return cached
+
     import jax
     import jax.numpy as jnp
-    from nanochat.tpu_causal_attn import attn_bwd, attn_fwd
+    from nanochat.tpu_causal_attn import (
+        attn_bwd,
+        attn_bwd_btd,
+        attn_bwd_hybrid,
+        attn_fwd,
+        attn_fwd_btd,
+        attn_fwd_hybrid,
+    )
 
-    # Keep (B, T, H, D) <-> (B, H, T, D) transposes inside jax_op so OpenXLA avoids
-    # eager/PyTorch .contiguous() HBM round-trips and saves only (B, T, H, D) activations.
-    @torch.tpu.pallas.jax_op("nanochat::causal_attn_fwd")
-    def _tpu_causal_attn_fwd(
-        q: jax.Array, k: jax.Array, v: jax.Array
-    ) -> tuple[jax.Array, jax.Array]:
-        out, lse = attn_fwd(
-            jnp.transpose(q, (0, 2, 1, 3)),
-            jnp.transpose(k, (0, 2, 1, 3)),
-            jnp.transpose(v, (0, 2, 1, 3)),
-        )
-        return jnp.transpose(out, (0, 2, 1, 3)), lse
+    if resolved == "btd":
+        @torch.tpu.pallas.jax_op("nanochat::causal_attn_fwd_btd")
+        def _fwd_op(
+            q: jax.Array, k: jax.Array, v: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            B, T, H, D = q.shape
+            out, lse = attn_fwd_btd(
+                q.reshape(B, T, H * D),
+                k.reshape(B, T, H * D),
+                v.reshape(B, T, H * D),
+                n_heads=H,
+            )
+            return out.reshape(B, T, H, D), lse
 
-    @torch.tpu.pallas.jax_op("nanochat::causal_attn_bwd")
-    def _tpu_causal_attn_bwd(
-        q: jax.Array,
-        k: jax.Array,
-        v: jax.Array,
-        out: jax.Array,
-        lse: jax.Array,
-        do: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        dq, dk, dv = attn_bwd(
-            jnp.transpose(q, (0, 2, 1, 3)),
-            jnp.transpose(k, (0, 2, 1, 3)),
-            jnp.transpose(v, (0, 2, 1, 3)),
-            jnp.transpose(out, (0, 2, 1, 3)),
-            lse,
-            jnp.transpose(do, (0, 2, 1, 3)),
-        )
-        return (
-            jnp.transpose(dq, (0, 2, 1, 3)),
-            jnp.transpose(dk, (0, 2, 1, 3)),
-            jnp.transpose(dv, (0, 2, 1, 3)),
-        )
+        @torch.tpu.pallas.jax_op("nanochat::causal_attn_bwd_btd")
+        def _bwd_op(
+            q: jax.Array,
+            k: jax.Array,
+            v: jax.Array,
+            out: jax.Array,
+            lse: jax.Array,
+            do: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            B, T, H, D = q.shape
+            dq, dk, dv = attn_bwd_btd(
+                q.reshape(B, T, H * D),
+                k.reshape(B, T, H * D),
+                v.reshape(B, T, H * D),
+                out.reshape(B, T, H * D),
+                lse,
+                do.reshape(B, T, H * D),
+                n_heads=H,
+            )
+            return (
+                dq.reshape(B, T, H, D),
+                dk.reshape(B, T, H, D),
+                dv.reshape(B, T, H, D),
+            )
+    elif resolved == "hybrid":
+        @torch.tpu.pallas.jax_op("nanochat::causal_attn_fwd_hybrid")
+        def _fwd_op(
+            q: jax.Array, k: jax.Array, v: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            B, T, H, D = q.shape
+            out, lse = attn_fwd_hybrid(
+                jnp.transpose(q, (0, 2, 1, 3)),
+                jnp.transpose(k, (0, 2, 1, 3)),
+                jnp.transpose(v, (0, 2, 1, 3)),
+            )
+            return out.reshape(B, T, H, D), lse
 
-    _TPU_CAUSAL_ATTN_FWD_OP = _tpu_causal_attn_fwd
-    _TPU_CAUSAL_ATTN_BWD_OP = _tpu_causal_attn_bwd
-    return _TPU_CAUSAL_ATTN_FWD_OP, _TPU_CAUSAL_ATTN_BWD_OP
+        @torch.tpu.pallas.jax_op("nanochat::causal_attn_bwd_hybrid")
+        def _bwd_op(
+            q: jax.Array,
+            k: jax.Array,
+            v: jax.Array,
+            out: jax.Array,
+            lse: jax.Array,
+            do: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            B, T, H, D = q.shape
+            dq, dk, dv = attn_bwd_hybrid(
+                jnp.transpose(q, (0, 2, 1, 3)),
+                jnp.transpose(k, (0, 2, 1, 3)),
+                jnp.transpose(v, (0, 2, 1, 3)),
+                out.reshape(B, T, H * D),
+                lse,
+                jnp.transpose(do, (0, 2, 1, 3)),
+            )
+            return (
+                dq.reshape(B, T, H, D),
+                dk.reshape(B, T, H, D),
+                dv.reshape(B, T, H, D),
+            )
+    else:
+        # Legacy WS13 baseline: (B, T, H, D) <-> (B, H, T, D) transposes inside jax_op.
+        @torch.tpu.pallas.jax_op("nanochat::causal_attn_fwd")
+        def _fwd_op(
+            q: jax.Array, k: jax.Array, v: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            out, lse = attn_fwd(
+                jnp.transpose(q, (0, 2, 1, 3)),
+                jnp.transpose(k, (0, 2, 1, 3)),
+                jnp.transpose(v, (0, 2, 1, 3)),
+            )
+            return jnp.transpose(out, (0, 2, 1, 3)), lse
+
+        @torch.tpu.pallas.jax_op("nanochat::causal_attn_bwd")
+        def _bwd_op(
+            q: jax.Array,
+            k: jax.Array,
+            v: jax.Array,
+            out: jax.Array,
+            lse: jax.Array,
+            do: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            dq, dk, dv = attn_bwd(
+                jnp.transpose(q, (0, 2, 1, 3)),
+                jnp.transpose(k, (0, 2, 1, 3)),
+                jnp.transpose(v, (0, 2, 1, 3)),
+                jnp.transpose(out, (0, 2, 1, 3)),
+                lse,
+                jnp.transpose(do, (0, 2, 1, 3)),
+            )
+            return (
+                jnp.transpose(dq, (0, 2, 1, 3)),
+                jnp.transpose(dk, (0, 2, 1, 3)),
+                jnp.transpose(dv, (0, 2, 1, 3)),
+            )
+
+    _TPU_CAUSAL_ATTN_OPS[resolved] = (_fwd_op, _bwd_op)
+    return _fwd_op, _bwd_op
 
 
 class _TpuCausalAttnFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v):
-        fwd_op, _ = _get_tpu_causal_attn_ops()
+        layout = _get_tpu_causal_attn_layout(n_heads=q.size(2))
+        fwd_op, _ = _get_tpu_causal_attn_ops(layout)
         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
         out, lse = fwd_op(qc, kc, vc)
         ctx.save_for_backward(qc, kc, vc, out, lse)
+        ctx.layout = layout
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
         q, k, v, out, lse = ctx.saved_tensors
-        _, bwd_op = _get_tpu_causal_attn_ops()
+        _, bwd_op = _get_tpu_causal_attn_ops(ctx.layout)
         return bwd_op(q, k, v, out, lse, grad_out.contiguous())
 
 

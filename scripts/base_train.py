@@ -512,8 +512,10 @@ if use_tpu_compiled_grad_accum:
                 loss_ = orig_model(x_, y_)
                 scaled_ = loss_ * _tpu_inv_ga
                 grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
+                # Mutate acc_grads_ in-place (discarded after this step) so XLA can alias/donate
+                # embedding accumulation buffers into scatter_custom_fusion without pre-scatter copies.
                 final_grads_ = tuple(
-                    a_ + (g_.float() if up else g_)
+                    a_.add_(g_.float() if up else g_)
                     for a_, g_, up in zip(acc_grads_, grads_, _tpu_fp32_acc_mask)
                 )
                 with torch.no_grad():

@@ -1,9 +1,17 @@
 """Custom Pallas TPU causal multi-head attention (fwd + bwd) for full-context L layers.
 
-Tuned on Cloud TPU v6e (Trillium) for `bfloat16` inputs of shape `(B, H, T, 128)` with
-`128 <= T <= 2048` and `T % 128 == 0` (no sliding window, MHA `Hq == Hkv`).
-Exports pure-JAX/Pallas `attn_fwd` and `attn_bwd` with zero eager TPU allocations at
-import or trace time and zero closed-over constant arrays, so callers can wrap them in
+Tuned on Cloud TPU v6e (Trillium) for `bfloat16` inputs with `D=128`,
+`128 <= T <= 2048`, and `T % 128 == 0` (no sliding window, MHA `Hq == Hkv`).
+Exports pure-JAX/Pallas forward/backward entry points in three HBM layouts:
+- `attn_fwd_btd` / `attn_bwd_btd`: native 3D `(B, T, H*D)` inputs & outputs
+  (zero `(B,T,H,D) <-> (B,H,T,D)` transposes and eliminates downstream XLA
+  2-hop attention-output retiling into `c_proj` / `dX` / `dW`).
+- `attn_fwd_hybrid` / `attn_bwd_hybrid`: 4D `(B, H, T, D)` inputs (`q,k,v,do`)
+  with 3D `(B, T, H*D)` outputs (`out,dq,dk,dv`).
+- `attn_fwd` / `attn_bwd`: 4D `(B, H, T, D)` inputs & outputs (WS13 baseline).
+
+All entry points have zero eager TPU allocations at import or trace time and
+zero closed-over constant arrays, so callers can wrap them in
 `@torch.tpu.pallas.jax_op` outside `torch.compile`.
 
 Key design points (from `tpu-kernel-development` slot `k02` iter 4):
@@ -99,6 +107,21 @@ def _mask_bwd_bf16_diag(p_bf16: jax.Array, qlen: int, strip_b: int) -> jax.Array
     return p_diag if qlen == strip_b else jnp.concatenate([p_diag, p_bf16[strip_b:qlen, :]], axis=0)
 
 
+def _read_head(ref, hi: int, t0: int, t1: int, head_dim: int, btd: bool) -> jax.Array:
+    """Slice `(t1 - t0, head_dim)` for head `hi` from either `(1, T, hp*D)` or `(1, hp, T, D)` VMEM ref."""
+    if btd:
+        return ref[0, t0:t1, hi * head_dim : (hi + 1) * head_dim]
+    return ref[0, hi, t0:t1, :]
+
+
+def _write_head(ref, hi: int, t0: int, t1: int, head_dim: int, btd: bool, val: jax.Array) -> None:
+    """Write `(t1 - t0, head_dim)` for head `hi` to either `(1, T, hp*D)` or `(1, hp, T, D)` VMEM ref."""
+    if btd:
+        ref[0, t0:t1, hi * head_dim : (hi + 1) * head_dim] = val
+    else:
+        ref[0, hi, t0:t1, :] = val
+
+
 def _fwd_kernel(
     q_ref,
     k_ref,
@@ -111,6 +134,8 @@ def _fwd_kernel(
     head_dim: int,
     strip_b: int,
     scale_log2e: float,
+    in_btd: bool = False,
+    out_btd: bool = False,
 ):
     n_lse_rows = seq_len // 128
     n_strips = seq_len // strip_b
@@ -118,15 +143,17 @@ def _fwd_kernel(
     ones_rows = jnp.ones((_VAUG_ROWS, seq_len), jnp.bfloat16)
 
     for hi in range(hp):
-        v_t = jnp.transpose(v_ref[0, hi, :, :])
+        v_t = jnp.transpose(_read_head(v_ref, hi, 0, seq_len, head_dim, in_btd))
         v_t_mat = jnp.concatenate([v_t, ones_rows], axis=0)
 
         s_list = []
         for si in idx_order:
             q0 = si * strip_b
             klen = q0 + strip_b
-            k_tile = k_ref[0, hi, 0:klen, :]
-            q_tile = (q_ref[0, hi, q0:klen, :].astype(jnp.float32) * scale_log2e).astype(jnp.bfloat16)
+            k_tile = _read_head(k_ref, hi, 0, klen, head_dim, in_btd)
+            q_tile = (
+                _read_head(q_ref, hi, q0, klen, head_dim, in_btd).astype(jnp.float32) * scale_log2e
+            ).astype(jnp.bfloat16)
             s_t = jax.lax.dot_general(
                 k_tile,
                 q_tile,
@@ -164,7 +191,7 @@ def _fwd_kernel(
 
         for si in range(n_strips):
             q0 = si * strip_b
-            o_ref[0, hi, q0 : q0 + strip_b, :] = o_slots[si]
+            _write_head(o_ref, hi, q0, q0 + strip_b, head_dim, out_btd, o_slots[si])
         lse_ref[0, hi, :, :] = jnp.concatenate(lse_chunks, axis=0)
 
 
@@ -186,9 +213,13 @@ def _bwd_kernel(
     *,
     hp: int,
     seq_len: int,
+    head_dim: int,
     strip_b: int,
     inv_sqrt_d: float,
     scale_log2e: float,
+    in_btd: bool = False,
+    o_btd: bool = False,
+    out_btd: bool = False,
 ):
     n_strips = seq_len // strip_b
     n_lse_rows = seq_len // 128
@@ -203,13 +234,15 @@ def _bwd_kernel(
 
     def _stage_sdp(hi: int, k0: int) -> tuple[jax.Array, jax.Array]:
         qlen = seq_len - k0
-        q_tile = q_ref[0, hi, k0:seq_len, :]
-        k_tile = (k_ref[0, hi, k0 : k0 + strip_b, :].astype(jnp.float32) * scale_log2e).astype(jnp.bfloat16)
+        q_tile = _read_head(q_ref, hi, k0, seq_len, head_dim, in_btd)
+        k_tile = (
+            _read_head(k_ref, hi, k0, k0 + strip_b, head_dim, in_btd).astype(jnp.float32) * scale_log2e
+        ).astype(jnp.bfloat16)
         s = jax.lax.dot_general(
             q_tile, k_tile, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
         )
-        do_tile = do_ref[0, hi, k0:seq_len, :]
-        v_tile = v_ref[0, hi, k0 : k0 + strip_b, :]
+        do_tile = _read_head(do_ref, hi, k0, seq_len, head_dim, in_btd)
+        v_tile = _read_head(v_ref, hi, k0, k0 + strip_b, head_dim, in_btd)
         lse_q = _get_lse(hi)[k0:seq_len, :]
         p_bf16 = _mask_bwd_bf16_diag(jnp.exp2(s - lse_q).astype(jnp.bfloat16), qlen, strip_b)
         dp = jax.lax.dot_general(
@@ -218,12 +251,14 @@ def _bwd_kernel(
         return p_bf16, dp
 
     def _prepare_head(hi: int) -> jax.Array:
-        q_t_sc[...] = jnp.transpose(q_ref[0, hi, :, :])
-        k_t_sc[...] = jnp.transpose(k_ref[0, hi, :, :])
-        do_t_sc[...] = jnp.transpose(do_ref[0, hi, :, :])
+        q_t_sc[...] = jnp.transpose(_read_head(q_ref, hi, 0, seq_len, head_dim, in_btd))
+        k_t_sc[...] = jnp.transpose(_read_head(k_ref, hi, 0, seq_len, head_dim, in_btd))
+        do_head = _read_head(do_ref, hi, 0, seq_len, head_dim, in_btd)
+        do_t_sc[...] = jnp.transpose(do_head)
         _get_lse(hi)
+        o_head = _read_head(o_ref, hi, 0, seq_len, head_dim, o_btd)
         return jnp.sum(
-            o_ref[0, hi, :, :].astype(jnp.float32) * do_ref[0, hi, :, :].astype(jnp.float32),
+            o_head.astype(jnp.float32) * do_head.astype(jnp.float32),
             axis=1,
             keepdims=True,
         )
@@ -248,13 +283,17 @@ def _bwd_kernel(
             k_t_tile, ds_t_sc[0:strip_b, 0:qlen], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
         )
 
-        dv_ref[0, hi, k0 : k0 + strip_b, :] = dv_t.astype(jnp.bfloat16).T
-        dk_ref[0, hi, k0 : k0 + strip_b, :] = (dk_t * inv_sqrt_d).astype(jnp.bfloat16).T
+        _write_head(dv_ref, hi, k0, k0 + strip_b, head_dim, out_btd, dv_t.astype(jnp.bfloat16).T)
+        _write_head(
+            dk_ref, hi, k0, k0 + strip_b, head_dim, out_btd, (dk_t * inv_sqrt_d).astype(jnp.bfloat16).T
+        )
 
         # Ascending column-strip order: ki == 0 initializes every row; [k0, k0 + strip_b) is always final.
         diag_sub = dq_delta[:, 0:strip_b]
         diag_cur = diag_sub if ki == 0 else (dq_t_acc[:, k0 : k0 + strip_b] + diag_sub)
-        dq_ref[0, hi, k0 : k0 + strip_b, :] = (diag_cur * inv_sqrt_d).astype(jnp.bfloat16).T
+        _write_head(
+            dq_ref, hi, k0, k0 + strip_b, head_dim, out_btd, (diag_cur * inv_sqrt_d).astype(jnp.bfloat16).T
+        )
         if qlen > strip_b:
             tail_sub = dq_delta[:, strip_b:qlen]
             dq_t_acc[:, k0 + strip_b : seq_len] = (
@@ -278,17 +317,34 @@ def _bwd_kernel(
         _stage_consume(hi, ki, k0, p_bf16, dp, di_full)
 
 
-def attn_fwd(q: jax.Array, k: jax.Array, v: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Forward causal attention: `(B, H, T, D)` bf16 -> `(out (B, H, T, D) bf16, lse (B, H, T) f32)`."""
-    batch_size, n_heads, seq_len, head_dim = q.shape
+def _attn_fwd_impl(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    batch_size: int,
+    n_heads: int,
+    seq_len: int,
+    head_dim: int,
+    in_btd: bool,
+    out_btd: bool,
+) -> tuple[jax.Array, jax.Array]:
     assert head_dim % 128 == 0 and seq_len <= MAX_SEQ_LEN, (seq_len, head_dim)
     strip_b = _pick_strip_b(seq_len)
     hp = _pick_hp(n_heads, _FWD_TARGET_HP)
     lse_rows = seq_len // 128
     scale_log2e = float(math.log2(math.e) / math.sqrt(head_dim))
 
-    qkv_spec = pl.BlockSpec((1, hp, seq_len, head_dim), lambda b, h: (b, h, 0, 0))
+    bhtd_spec = pl.BlockSpec((1, hp, seq_len, head_dim), lambda b, h: (b, h, 0, 0))
+    btd_spec = pl.BlockSpec((1, seq_len, hp * head_dim), lambda b, h: (b, 0, h))
+    in_spec = btd_spec if in_btd else bhtd_spec
+    out_spec = btd_spec if out_btd else bhtd_spec
     lse_spec = pl.BlockSpec((1, hp, lse_rows, 128), lambda b, h: (b, h, 0, 0))
+    out_shape_tensor = (
+        (batch_size, seq_len, n_heads * head_dim)
+        if out_btd
+        else (batch_size, n_heads, seq_len, head_dim)
+    )
     out, lse_4d = pl.pallas_call(
         functools.partial(
             _fwd_kernel,
@@ -297,15 +353,17 @@ def attn_fwd(q: jax.Array, k: jax.Array, v: jax.Array) -> tuple[jax.Array, jax.A
             head_dim=head_dim,
             strip_b=strip_b,
             scale_log2e=scale_log2e,
+            in_btd=in_btd,
+            out_btd=out_btd,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
             grid=(batch_size, n_heads // hp),
-            in_specs=(qkv_spec, qkv_spec, qkv_spec),
-            out_specs=(qkv_spec, lse_spec),
+            in_specs=(in_spec, in_spec, in_spec),
+            out_specs=(out_spec, lse_spec),
         ),
         out_shape=(
-            jax.ShapeDtypeStruct((batch_size, n_heads, seq_len, head_dim), jnp.bfloat16),
+            jax.ShapeDtypeStruct(out_shape_tensor, jnp.bfloat16),
             jax.ShapeDtypeStruct((batch_size, n_heads, lse_rows, 128), jnp.float32),
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
@@ -316,16 +374,22 @@ def attn_fwd(q: jax.Array, k: jax.Array, v: jax.Array) -> tuple[jax.Array, jax.A
     return out, lse_4d.reshape((batch_size, n_heads, seq_len))
 
 
-def attn_bwd(
+def _attn_bwd_impl(
     q: jax.Array,
     k: jax.Array,
     v: jax.Array,
     out: jax.Array,
     lse: jax.Array,
     do: jax.Array,
+    *,
+    batch_size: int,
+    n_heads: int,
+    seq_len: int,
+    head_dim: int,
+    in_btd: bool,
+    o_btd: bool,
+    out_btd: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Backward causal attention: returns `(dq, dk, dv)` in `(B, H, T, D)` bf16."""
-    batch_size, n_heads, seq_len, head_dim = q.shape
     assert head_dim % 128 == 0 and seq_len <= MAX_SEQ_LEN, (seq_len, head_dim)
     strip_b = _pick_strip_b(seq_len)
     hp = _pick_hp(n_heads, _BWD_TARGET_HP)
@@ -334,8 +398,17 @@ def attn_bwd(
     scale_log2e = float(math.log2(math.e) * inv_sqrt_d)
     lse_4d = lse.reshape((batch_size, n_heads, lse_rows, 128))
 
-    qkv_spec = pl.BlockSpec((1, hp, seq_len, head_dim), lambda b, h: (b, h, 0, 0))
+    bhtd_spec = pl.BlockSpec((1, hp, seq_len, head_dim), lambda b, h: (b, h, 0, 0))
+    btd_spec = pl.BlockSpec((1, seq_len, hp * head_dim), lambda b, h: (b, 0, h))
+    in_spec = btd_spec if in_btd else bhtd_spec
+    o_spec = btd_spec if o_btd else bhtd_spec
+    out_spec = btd_spec if out_btd else bhtd_spec
     lse_spec = pl.BlockSpec((1, hp, lse_rows, 128), lambda b, h: (b, h, 0, 0))
+    out_shape_tensor = (
+        (batch_size, seq_len, n_heads * head_dim)
+        if out_btd
+        else (batch_size, n_heads, seq_len, head_dim)
+    )
     scratches = (
         pltpu.VMEM((head_dim, seq_len), jnp.bfloat16),
         pltpu.VMEM((head_dim, seq_len), jnp.bfloat16),
@@ -348,24 +421,117 @@ def attn_bwd(
             _bwd_kernel,
             hp=hp,
             seq_len=seq_len,
+            head_dim=head_dim,
             strip_b=strip_b,
             inv_sqrt_d=inv_sqrt_d,
             scale_log2e=scale_log2e,
+            in_btd=in_btd,
+            o_btd=o_btd,
+            out_btd=out_btd,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
             grid=(batch_size, n_heads // hp),
-            in_specs=(qkv_spec, qkv_spec, qkv_spec, qkv_spec, qkv_spec, lse_spec),
-            out_specs=(qkv_spec, qkv_spec, qkv_spec),
+            in_specs=(in_spec, in_spec, in_spec, o_spec, in_spec, lse_spec),
+            out_specs=(out_spec, out_spec, out_spec),
             scratch_shapes=scratches,
         ),
         out_shape=(
-            jax.ShapeDtypeStruct((batch_size, n_heads, seq_len, head_dim), jnp.bfloat16),
-            jax.ShapeDtypeStruct((batch_size, n_heads, seq_len, head_dim), jnp.bfloat16),
-            jax.ShapeDtypeStruct((batch_size, n_heads, seq_len, head_dim), jnp.bfloat16),
+            jax.ShapeDtypeStruct(out_shape_tensor, jnp.bfloat16),
+            jax.ShapeDtypeStruct(out_shape_tensor, jnp.bfloat16),
+            jax.ShapeDtypeStruct(out_shape_tensor, jnp.bfloat16),
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
         cost_estimate=_causal_strip_cost(batch_size, n_heads, seq_len, head_dim, strip_b, is_bwd=True),
         name="causal_attn_bwd",
         debug=False,
     )(q, k, v, out, do, lse_4d)
+
+
+def attn_fwd(q: jax.Array, k: jax.Array, v: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Forward causal attention: `(B, H, T, D)` bf16 -> `(out (B, H, T, D) bf16, lse (B, H, T) f32)`."""
+    batch_size, n_heads, seq_len, head_dim = q.shape
+    return _attn_fwd_impl(
+        q, k, v,
+        batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
+        in_btd=False, out_btd=False,
+    )
+
+
+def attn_bwd(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    out: jax.Array,
+    lse: jax.Array,
+    do: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Backward causal attention: `(B, H, T, D)` bf16 -> `(dq, dk, dv)` in `(B, H, T, D)` bf16."""
+    batch_size, n_heads, seq_len, head_dim = q.shape
+    return _attn_bwd_impl(
+        q, k, v, out, lse, do,
+        batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
+        in_btd=False, o_btd=False, out_btd=False,
+    )
+
+
+def attn_fwd_btd(
+    q: jax.Array, k: jax.Array, v: jax.Array, *, n_heads: int
+) -> tuple[jax.Array, jax.Array]:
+    """Forward causal attention: `(B, T, H*D)` bf16 -> `(out (B, T, H*D) bf16, lse (B, H, T) f32)`."""
+    batch_size, seq_len, hidden = q.shape
+    assert hidden % n_heads == 0, (hidden, n_heads)
+    head_dim = hidden // n_heads
+    return _attn_fwd_impl(
+        q, k, v,
+        batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
+        in_btd=True, out_btd=True,
+    )
+
+
+def attn_bwd_btd(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    out: jax.Array,
+    lse: jax.Array,
+    do: jax.Array,
+    *,
+    n_heads: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Backward causal attention: `(B, T, H*D)` bf16 -> `(dq, dk, dv)` in `(B, T, H*D)` bf16."""
+    batch_size, seq_len, hidden = q.shape
+    assert hidden % n_heads == 0, (hidden, n_heads)
+    head_dim = hidden // n_heads
+    return _attn_bwd_impl(
+        q, k, v, out, lse, do,
+        batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
+        in_btd=True, o_btd=True, out_btd=True,
+    )
+
+
+def attn_fwd_hybrid(q: jax.Array, k: jax.Array, v: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Forward causal attention: `(B, H, T, D)` inputs -> `(out (B, T, H*D) bf16, lse (B, H, T) f32)`."""
+    batch_size, n_heads, seq_len, head_dim = q.shape
+    return _attn_fwd_impl(
+        q, k, v,
+        batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
+        in_btd=False, out_btd=True,
+    )
+
+
+def attn_bwd_hybrid(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    out: jax.Array,
+    lse: jax.Array,
+    do: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Backward causal attention: `(B, H, T, D)` q/k/v/do + `(B, T, H*D)` out -> `(dq, dk, dv)` in `(B, T, H*D)`."""
+    batch_size, n_heads, seq_len, head_dim = q.shape
+    return _attn_bwd_impl(
+        q, k, v, out, lse, do,
+        batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
+        in_btd=False, o_btd=True, out_btd=True,
+    )
