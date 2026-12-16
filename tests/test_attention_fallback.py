@@ -681,13 +681,108 @@ class TestTPUCausalPallas:
         assert torch.equal(dk_new, dk_ref), f"{layout} dk differs from bhtd"
         assert torch.equal(dv_new, dv_ref), f"{layout} dv differs from bhtd"
 
-    def test_eligibility_guards(self):
+    @pytest.mark.parametrize("B,T,H,W,rmsnorm", [
+        (2, 256, 6, 128, False),     # W < strip_b=256 (overlapping diag + window bounds)
+        (2, 512, 6, 256, False),     # W == strip_b
+        (2, 1024, 6, 256, False),
+        (1, 2048, 12, 512, True),    # Production d24 S layer (btd via auto)
+        (1, 2048, 16, 512, True),    # Production d32 S layer (bhtd via auto)
+    ])
+    def test_sliding_window_compiled_backward_matches_reference(self, B, T, H, W, rmsnorm):
+        D = 128
+        torch.manual_seed(300 + T + H + W)
+        q_data = torch.randn(B, T, H, D, dtype=self.DTYPE)
+        k_data = torch.randn(B, T, H, D, dtype=self.DTYPE)
+        if rmsnorm:
+            q_data = torch.nn.functional.rms_norm(q_data, (D,)) * 1.2
+            k_data = torch.nn.functional.rms_norm(k_data, (D,)) * 1.2
+        q_data = q_data.to(self.DEVICE)
+        k_data = k_data.to(self.DEVICE)
+        v_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        g_data = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        wsize = (W, 0)
+        warmup_tpu_causal_attn_ops()
+
+        def run_compiled(impl):
+            set_impl(impl)
+            torch._dynamo.reset()
+            fn = torch.compile(
+                lambda q_, k_, v_: flash_attn.flash_attn_func(q_, k_, v_, causal=True, window_size=wsize),
+                backend="tpu",
+                dynamic=False,
+                fullgraph=True,
+            )
+            q = q_data.clone().detach().requires_grad_(True)
+            k = k_data.clone().detach().requires_grad_(True)
+            v = v_data.clone().detach().requires_grad_(True)
+            y = fn(q, k, v)
+            y.backward(g_data)
+            torch.accelerator.synchronize()
+            return y.detach(), q.grad.detach(), k.grad.detach(), v.grad.detach()
+
+        y_p, dq_p, dk_p, dv_p = run_compiled("pallas")
+        ref_impl = "splash" if (HAS_SPLASH and T >= 1024) else "sdpa"
+        y_r, dq_r, dk_r, dv_r = run_compiled(ref_impl)
         set_impl(None)
+
+        assert y_p.dtype == self.DTYPE and dq_p.dtype == self.DTYPE
+        assert dk_p.dtype == self.DTYPE and dv_p.dtype == self.DTYPE
+        assert_close(y_p.float(), y_r.float(), f"pallas_sw_y_T{T}_W{W}_H{H}", atol=2e-2, rtol=2e-2)
+        assert_close(dq_p.float(), dq_r.float(), f"pallas_sw_dq_T{T}_W{W}_H{H}", atol=5e-2, rtol=5e-2)
+        assert_close(dk_p.float(), dk_r.float(), f"pallas_sw_dk_T{T}_W{W}_H{H}", atol=5e-2, rtol=5e-2)
+        assert_close(dv_p.float(), dv_r.float(), f"pallas_sw_dv_T{T}_W{W}_H{H}", atol=5e-2, rtol=5e-2)
+
+    def test_sliding_window_strict_band_and_overflow_spike(self):
+        B, T, H, D, W = 1, 1024, 6, 128, 256
+        torch.manual_seed(88)
+        q = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        k = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        v = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        g = torch.randn(B, T, H, D, dtype=self.DTYPE).to(self.DEVICE)
+        set_impl("pallas")
+        try:
+            # Overflow spikes outside both sides of the sliding window
+            q_hi = q.clone()
+            k_hi = k.clone()
+            q_hi[:, 768:] = 100.0
+            k_hi[:, :256] = 100.0   # below window (q - k > 256)
+            q_hi[:, :256] = 100.0
+            k_hi[:, 768:] = 100.0   # above causal diag (k > q)
+            q_hi.requires_grad_(True)
+            k_hi.requires_grad_(True)
+            v_hi = v.clone().requires_grad_(True)
+            y_hi = flash_attn.flash_attn_func(q_hi, k_hi, v_hi, causal=True, window_size=(W, 0))
+            y_hi.backward(g)
+            torch.accelerator.synchronize()
+            for t in (y_hi, q_hi.grad, k_hi.grad, v_hi.grad):
+                assert torch.isfinite(t).all()
+
+            # Zero leakage from keys strictly older than window (k < q - W)
+            k2 = k.clone()
+            v2 = v.clone()
+            k2[:, :256] = -500.0
+            v2[:, :256] = 500.0
+            with torch.no_grad():
+                y1 = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(W, 0))
+                y2 = flash_attn.flash_attn_func(q, k2, v2, causal=True, window_size=(W, 0))
+            torch.accelerator.synchronize()
+            # Queries q >= 256 + 256 = 512 cannot attend to k < 256 (512 - 255 = 257 > 256)
+            assert torch.equal(y1[:, 512:], y2[:, 512:])
+        finally:
+            set_impl(None)
+
+    def test_eligibility_guards(self, monkeypatch):
+        set_impl(None)
+        monkeypatch.delenv("NANOCHAT_TPU_CAUSAL_ATTN_WINDOW", raising=False)
         q = torch.empty(1, 256, 6, 128, dtype=self.DTYPE, device="tpu")
         assert fa_module._can_use_tpu_causal_attn(q, q, q, True, (-1, 0))
         assert fa_module._can_use_tpu_causal_attn(q, q, q, True, (256, 0))
-        assert not fa_module._can_use_tpu_causal_attn(q, q, q, False, (-1, 0))
+        assert fa_module._can_use_tpu_causal_attn(q, q, q, True, (128, 0))
+        assert not fa_module._can_use_tpu_causal_attn(q, q, q, True, (64, 0))
+        monkeypatch.setenv("NANOCHAT_TPU_CAUSAL_ATTN_WINDOW", "0")
         assert not fa_module._can_use_tpu_causal_attn(q, q, q, True, (128, 0))
+        monkeypatch.delenv("NANOCHAT_TPU_CAUSAL_ATTN_WINDOW", raising=False)
+        assert not fa_module._can_use_tpu_causal_attn(q, q, q, False, (-1, 0))
         assert not fa_module._can_use_tpu_causal_attn(q, torch.empty(1, 256, 2, 128, dtype=self.DTYPE, device="tpu"), torch.empty(1, 256, 2, 128, dtype=self.DTYPE, device="tpu"), True, (-1, 0))
         assert not fa_module._can_use_tpu_causal_attn(torch.empty(1, 256, 6, 64, dtype=self.DTYPE, device="tpu"), torch.empty(1, 256, 6, 64, dtype=self.DTYPE, device="tpu"), torch.empty(1, 256, 6, 64, dtype=self.DTYPE, device="tpu"), True, (-1, 0))
         assert not fa_module._can_use_tpu_causal_attn(torch.empty(1, 64, 6, 128, dtype=self.DTYPE, device="tpu"), torch.empty(1, 64, 6, 128, dtype=self.DTYPE, device="tpu"), torch.empty(1, 64, 6, 128, dtype=self.DTYPE, device="tpu"), True, (-1, 0))

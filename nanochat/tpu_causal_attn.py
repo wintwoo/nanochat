@@ -1,7 +1,11 @@
-"""Custom Pallas TPU causal multi-head attention (fwd + bwd) for full-context L layers.
+"""Custom Pallas TPU causal multi-head attention (fwd + bwd) for L & S layers.
 
 Tuned on Cloud TPU v6e (Trillium) for `bfloat16` inputs with `D=128`,
-`128 <= T <= 2048`, and `T % 128 == 0` (no sliding window, MHA `Hq == Hkv`).
+`128 <= T <= 2048`, and `T % 128 == 0` (MHA `Hq == Hkv`), supporting both:
+- Full-context causal `L` layers (`window_size=None` or `window_size >= T`)
+- Banded sliding-window causal `S` layers (`0 < window_size < T`, inclusive
+  `0 <= q - k <= window_size`, `window_size % 128 == 0`, e.g. `window_size=512`)
+
 Exports pure-JAX/Pallas forward/backward entry points in three HBM layouts:
 - `attn_fwd_btd` / `attn_bwd_btd`: native 3D `(B, T, H*D)` inputs & outputs
   (zero `(B,T,H,D) <-> (B,H,T,D)` transposes and eliminates downstream XLA
@@ -64,6 +68,33 @@ def _pyramid_order(n: int) -> list[int]:
     return list(range(0, n, 2)) + list(range(1, n, 2))[::-1]
 
 
+def _normalize_window_size(window_size: int | None, seq_len: int) -> int | None:
+    """Normalize inclusive left window size: None means full causal; otherwise 0 < W < seq_len."""
+    if window_size is None or window_size < 0 or window_size >= seq_len:
+        return None
+    assert window_size > 0 and window_size % 128 == 0, (
+        f"window_size must be a positive multiple of 128 (or None/-1), got {window_size}"
+    )
+    return int(window_size)
+
+
+def _fwd_k_bounds(q0: int, strip_b: int, window_size: int | None) -> tuple[int, int]:
+    """Return `(k_start, k_end)` for forward query strip `[q0, q0 + strip_b)`."""
+    k_end = q0 + strip_b
+    if window_size is None:
+        return 0, k_end
+    k_start = max(0, q0 - window_size)
+    return k_start, k_end
+
+
+def _bwd_q_bounds(k0: int, strip_b: int, seq_len: int, window_size: int | None) -> tuple[int, int]:
+    """Return `(q_start, q_end)` for backward key strip `[k0, k0 + strip_b)`."""
+    if window_size is None:
+        return k0, seq_len
+    q_end = min(seq_len, k0 + strip_b + window_size)
+    return k0, q_end
+
+
 def _causal_strip_cost(
     batch_size: int,
     n_heads: int,
@@ -71,11 +102,26 @@ def _causal_strip_cost(
     head_dim: int,
     strip_b: int,
     *,
+    window_size: int | None = None,
     is_bwd: bool,
 ) -> pl.CostEstimate:
-    """Compute exact live-tile `pl.CostEstimate` for causal strip attention."""
+    """Compute exact live-tile `pl.CostEstimate` for full or banded causal strip attention."""
     n_strips = seq_len // strip_b
-    n_pairs = batch_size * n_heads * (n_strips * (n_strips + 1) // 2) * strip_b * strip_b
+    if is_bwd:
+        live_area = sum(
+            (_bwd_q_bounds(ki * strip_b, strip_b, seq_len, window_size)[1] - ki * strip_b) * strip_b
+            for ki in range(n_strips)
+        )
+    else:
+        live_area = sum(
+            (
+                _fwd_k_bounds(si * strip_b, strip_b, window_size)[1]
+                - _fwd_k_bounds(si * strip_b, strip_b, window_size)[0]
+            )
+            * strip_b
+            for si in range(n_strips)
+        )
+    n_pairs = batch_size * n_heads * live_area
     tensor_bytes = batch_size * n_heads * seq_len * head_dim * 2
     lse_bytes = batch_size * n_heads * seq_len * 4
     if is_bwd:
@@ -91,20 +137,75 @@ def _causal_strip_cost(
     )
 
 
-def _mask_fwd_diag(s_t: jax.Array, q0: int, klen: int, strip_b: int) -> jax.Array:
-    """Mask only the trailing `(strip_b, strip_b)` diagonal block of `S^T`."""
+def _mask_fwd_strip(
+    s_t: jax.Array, q0: int, k_start: int, k_end: int, strip_b: int, window_size: int | None
+) -> jax.Array:
+    """Apply causal (and optional inclusive sliding-window) mask to `S^T` of shape `(k_end - k_start, strip_b)`."""
+    klen = k_end - k_start
+    diag_off = q0 - k_start  # local row index where k == q0
+
+    # Fast path: no lower-window cutoff touches this strip (full causal or early strips with q1 - 1 - k_start <= W).
+    if window_size is None or (k_end - 1 - k_start) <= window_size:
+        q_idx = jax.lax.broadcasted_iota(jnp.int32, (strip_b, strip_b), 1)
+        k_idx = jax.lax.broadcasted_iota(jnp.int32, (strip_b, strip_b), 0)
+        s_diag = jnp.where(q_idx >= k_idx, s_t[diag_off:klen, :], _MASK_VALUE)
+        return s_diag if diag_off == 0 else jnp.concatenate([s_t[0:diag_off, :], s_diag], axis=0)
+
+    # Small window (W < strip_b): upper and lower boundaries overlap; mask full compact strip.
+    lead_end = k_end - window_size - k_start  # rows [0, lead_end) can have q - k > W
+    if lead_end > diag_off:
+        q_abs = q0 + jax.lax.broadcasted_iota(jnp.int32, (klen, strip_b), 1)
+        k_abs = k_start + jax.lax.broadcasted_iota(jnp.int32, (klen, strip_b), 0)
+        diff = q_abs - k_abs
+        return jnp.where((diff >= 0) & (diff <= window_size), s_t, _MASK_VALUE)
+
+    # Normal banded path (W >= strip_b): mask leading [0, lead_end) and trailing [diag_off, klen); middle is unmasked.
+    q_lead = q0 + jax.lax.broadcasted_iota(jnp.int32, (lead_end, strip_b), 1)
+    k_lead = k_start + jax.lax.broadcasted_iota(jnp.int32, (lead_end, strip_b), 0)
+    s_lead = jnp.where((q_lead - k_lead) <= window_size, s_t[0:lead_end, :], _MASK_VALUE)
+
     q_idx = jax.lax.broadcasted_iota(jnp.int32, (strip_b, strip_b), 1)
     k_idx = jax.lax.broadcasted_iota(jnp.int32, (strip_b, strip_b), 0)
-    return jnp.where(q_idx >= k_idx, s_t[q0:klen, :], _MASK_VALUE)
+    s_diag = jnp.where(q_idx >= k_idx, s_t[diag_off:klen, :], _MASK_VALUE)
+
+    if lead_end == diag_off:
+        return jnp.concatenate([s_lead, s_diag], axis=0)
+    return jnp.concatenate([s_lead, s_t[lead_end:diag_off, :], s_diag], axis=0)
 
 
-def _mask_bwd_bf16_diag(p_bf16: jax.Array, qlen: int, strip_b: int) -> jax.Array:
-    """Bitwise-mask the leading `(strip_b, strip_b)` diagonal block of `bf16` `P` to 0."""
+def _mask_bwd_bf16_strip(
+    p_bf16: jax.Array, k0: int, q_end: int, strip_b: int, window_size: int | None
+) -> jax.Array:
+    """Bitwise-mask out-of-window entries of `bf16` `P` (shape `(q_end - k0, strip_b)`) to exact 0.0."""
+    qlen = q_end - k0
+    # Fast path: no lower-window cutoff touches this strip (full causal or late strips with q_end - 1 - k0 <= W).
+    if window_size is None or (q_end - 1 - k0) <= window_size:
+        q_idx = jax.lax.broadcasted_iota(jnp.int32, (strip_b, strip_b), 0)
+        k_idx = jax.lax.broadcasted_iota(jnp.int32, (strip_b, strip_b), 1)
+        p_diag = jnp.where(q_idx >= k_idx, p_bf16[0:strip_b, :], jnp.bfloat16(0.0))
+        return p_diag if qlen == strip_b else jnp.concatenate([p_diag, p_bf16[strip_b:qlen, :]], axis=0)
+
+    # Small window (W < strip_b): upper and lower boundaries overlap; mask full compact strip.
+    trail_start = window_size  # rows [trail_start, qlen) can have q - k > W (since window_size % 128 == 0)
+    if trail_start < strip_b:
+        q_abs = k0 + jax.lax.broadcasted_iota(jnp.int32, (qlen, strip_b), 0)
+        k_abs = k0 + jax.lax.broadcasted_iota(jnp.int32, (qlen, strip_b), 1)
+        diff = q_abs - k_abs
+        return jnp.where((diff >= 0) & (diff <= window_size), p_bf16, jnp.bfloat16(0.0))
+
+    # Normal banded path (W >= strip_b): mask leading [0, strip_b) and trailing [trail_start, qlen); middle is unmasked.
     q_idx = jax.lax.broadcasted_iota(jnp.int32, (strip_b, strip_b), 0)
     k_idx = jax.lax.broadcasted_iota(jnp.int32, (strip_b, strip_b), 1)
-    # Bitwise select guarantees exact 0.0 on upper triangle even if unmasked exp2 overflowed.
     p_diag = jnp.where(q_idx >= k_idx, p_bf16[0:strip_b, :], jnp.bfloat16(0.0))
-    return p_diag if qlen == strip_b else jnp.concatenate([p_diag, p_bf16[strip_b:qlen, :]], axis=0)
+
+    trail_len = qlen - trail_start
+    q_trail = (k0 + trail_start) + jax.lax.broadcasted_iota(jnp.int32, (trail_len, strip_b), 0)
+    k_trail = k0 + jax.lax.broadcasted_iota(jnp.int32, (trail_len, strip_b), 1)
+    p_trail = jnp.where((q_trail - k_trail) <= window_size, p_bf16[trail_start:qlen, :], jnp.bfloat16(0.0))
+
+    if trail_start == strip_b:
+        return jnp.concatenate([p_diag, p_trail], axis=0)
+    return jnp.concatenate([p_diag, p_bf16[strip_b:trail_start, :], p_trail], axis=0)
 
 
 def _read_head(ref, hi: int, t0: int, t1: int, head_dim: int, btd: bool) -> jax.Array:
@@ -134,6 +235,7 @@ def _fwd_kernel(
     head_dim: int,
     strip_b: int,
     scale_log2e: float,
+    window_size: int | None = None,
     in_btd: bool = False,
     out_btd: bool = False,
 ):
@@ -149,10 +251,10 @@ def _fwd_kernel(
         s_list = []
         for si in idx_order:
             q0 = si * strip_b
-            klen = q0 + strip_b
-            k_tile = _read_head(k_ref, hi, 0, klen, head_dim, in_btd)
+            k_start, k_end = _fwd_k_bounds(q0, strip_b, window_size)
+            k_tile = _read_head(k_ref, hi, k_start, k_end, head_dim, in_btd)
             q_tile = (
-                _read_head(q_ref, hi, q0, klen, head_dim, in_btd).astype(jnp.float32) * scale_log2e
+                _read_head(q_ref, hi, q0, q0 + strip_b, head_dim, in_btd).astype(jnp.float32) * scale_log2e
             ).astype(jnp.bfloat16)
             s_t = jax.lax.dot_general(
                 k_tile,
@@ -160,8 +262,7 @@ def _fwd_kernel(
                 (((1,), (1,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )
-            s_diag = _mask_fwd_diag(s_t, q0, klen, strip_b)
-            s_t = s_diag if q0 == 0 else jnp.concatenate([s_t[0:q0, :], s_diag], axis=0)
+            s_t = _mask_fwd_strip(s_t, q0, k_start, k_end, strip_b, window_size)
             s_list.append(s_t)
 
         sm_list = []
@@ -174,9 +275,9 @@ def _fwd_kernel(
         lse_chunks = [None] * n_lse_rows
         for si, (p_bf16, m_row) in zip(idx_order, sm_list):
             q0 = si * strip_b
-            klen = q0 + strip_b
+            k_start, k_end = _fwd_k_bounds(q0, strip_b, window_size)
             o_all = jax.lax.dot_general(
-                v_t_mat[:, 0:klen],
+                v_t_mat[:, k_start:k_end],
                 p_bf16,
                 (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
@@ -217,6 +318,7 @@ def _bwd_kernel(
     strip_b: int,
     inv_sqrt_d: float,
     scale_log2e: float,
+    window_size: int | None = None,
     in_btd: bool = False,
     o_btd: bool = False,
     out_btd: bool = False,
@@ -233,18 +335,20 @@ def _bwd_kernel(
         return lse_cache[hi]
 
     def _stage_sdp(hi: int, k0: int) -> tuple[jax.Array, jax.Array]:
-        qlen = seq_len - k0
-        q_tile = _read_head(q_ref, hi, k0, seq_len, head_dim, in_btd)
+        _, q_end = _bwd_q_bounds(k0, strip_b, seq_len, window_size)
+        q_tile = _read_head(q_ref, hi, k0, q_end, head_dim, in_btd)
         k_tile = (
             _read_head(k_ref, hi, k0, k0 + strip_b, head_dim, in_btd).astype(jnp.float32) * scale_log2e
         ).astype(jnp.bfloat16)
         s = jax.lax.dot_general(
             q_tile, k_tile, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
         )
-        do_tile = _read_head(do_ref, hi, k0, seq_len, head_dim, in_btd)
+        do_tile = _read_head(do_ref, hi, k0, q_end, head_dim, in_btd)
         v_tile = _read_head(v_ref, hi, k0, k0 + strip_b, head_dim, in_btd)
-        lse_q = _get_lse(hi)[k0:seq_len, :]
-        p_bf16 = _mask_bwd_bf16_diag(jnp.exp2(s - lse_q).astype(jnp.bfloat16), qlen, strip_b)
+        lse_q = _get_lse(hi)[k0:q_end, :]
+        p_bf16 = _mask_bwd_bf16_strip(
+            jnp.exp2(s - lse_q).astype(jnp.bfloat16), k0, q_end, strip_b, window_size
+        )
         dp = jax.lax.dot_general(
             do_tile, v_tile, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
         )
@@ -264,11 +368,14 @@ def _bwd_kernel(
         )
 
     def _stage_consume(hi: int, ki: int, k0: int, p_bf16: jax.Array, dp: jax.Array, di_full: jax.Array):
-        qlen = seq_len - k0
+        _, q_end = _bwd_q_bounds(k0, strip_b, seq_len, window_size)
+        qlen = q_end - k0
+        prev_q_end = 0 if ki == 0 else _bwd_q_bounds((ki - 1) * strip_b, strip_b, seq_len, window_size)[1]
+
         k_t_tile = k_t_sc[:, k0 : k0 + strip_b]
-        do_t_tile = do_t_sc[:, k0:seq_len]
-        q_t_tile = q_t_sc[:, k0:seq_len]
-        di_q = di_full[k0:seq_len, :]
+        do_t_tile = do_t_sc[:, k0:q_end]
+        q_t_tile = q_t_sc[:, k0:q_end]
+        di_q = di_full[k0:q_end, :]
         ds_bf16 = (p_bf16.astype(jnp.float32) * (dp - di_q)).astype(jnp.bfloat16)
 
         # Store ds^T into explicit VMEM scratch before matmuls to avoid fused-RHS transpose lowering.
@@ -288,17 +395,33 @@ def _bwd_kernel(
             dk_ref, hi, k0, k0 + strip_b, head_dim, out_btd, (dk_t * inv_sqrt_d).astype(jnp.bfloat16).T
         )
 
-        # Ascending column-strip order: ki == 0 initializes every row; [k0, k0 + strip_b) is always final.
+        # Ascending column-strip order: [k0, k0 + strip_b) is always final; rows >= prev_q_end are first-touch.
         diag_sub = dq_delta[:, 0:strip_b]
-        diag_cur = diag_sub if ki == 0 else (dq_t_acc[:, k0 : k0 + strip_b] + diag_sub)
+        if prev_q_end <= k0:
+            diag_cur = diag_sub
+        elif prev_q_end >= k0 + strip_b:
+            diag_cur = dq_t_acc[:, k0 : k0 + strip_b] + diag_sub
+        else:
+            split = prev_q_end - k0
+            diag_cur = jnp.concatenate(
+                [dq_t_acc[:, k0:prev_q_end] + diag_sub[:, 0:split], diag_sub[:, split:strip_b]],
+                axis=1,
+            )
         _write_head(
             dq_ref, hi, k0, k0 + strip_b, head_dim, out_btd, (diag_cur * inv_sqrt_d).astype(jnp.bfloat16).T
         )
+
         if qlen > strip_b:
-            tail_sub = dq_delta[:, strip_b:qlen]
-            dq_t_acc[:, k0 + strip_b : seq_len] = (
-                tail_sub if ki == 0 else (dq_t_acc[:, k0 + strip_b : seq_len] + tail_sub)
-            )
+            t_start = k0 + strip_b
+            add_end = min(q_end, max(t_start, prev_q_end))
+            if add_end > t_start:
+                add_len = add_end - t_start
+                dq_t_acc[:, t_start:add_end] = (
+                    dq_t_acc[:, t_start:add_end] + dq_delta[:, strip_b : strip_b + add_len]
+                )
+            if q_end > add_end:
+                init_off = strip_b + (add_end - t_start)
+                dq_t_acc[:, add_end:q_end] = dq_delta[:, init_off:qlen]
 
     items = [(hi, ki, ki * strip_b) for hi in range(hp) for ki in range(n_strips)]
     n_items = len(items)
@@ -328,8 +451,10 @@ def _attn_fwd_impl(
     head_dim: int,
     in_btd: bool,
     out_btd: bool,
+    window_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     assert head_dim % 128 == 0 and seq_len <= MAX_SEQ_LEN, (seq_len, head_dim)
+    norm_window = _normalize_window_size(window_size, seq_len)
     strip_b = _pick_strip_b(seq_len)
     hp = _pick_hp(n_heads, _FWD_TARGET_HP)
     lse_rows = seq_len // 128
@@ -345,6 +470,7 @@ def _attn_fwd_impl(
         if out_btd
         else (batch_size, n_heads, seq_len, head_dim)
     )
+    kname = "causal_attn_fwd" if norm_window is None else f"causal_attn_fwd_w{norm_window}"
     out, lse_4d = pl.pallas_call(
         functools.partial(
             _fwd_kernel,
@@ -353,6 +479,7 @@ def _attn_fwd_impl(
             head_dim=head_dim,
             strip_b=strip_b,
             scale_log2e=scale_log2e,
+            window_size=norm_window,
             in_btd=in_btd,
             out_btd=out_btd,
         ),
@@ -367,8 +494,10 @@ def _attn_fwd_impl(
             jax.ShapeDtypeStruct((batch_size, n_heads, lse_rows, 128), jnp.float32),
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
-        cost_estimate=_causal_strip_cost(batch_size, n_heads, seq_len, head_dim, strip_b, is_bwd=False),
-        name="causal_attn_fwd",
+        cost_estimate=_causal_strip_cost(
+            batch_size, n_heads, seq_len, head_dim, strip_b, window_size=norm_window, is_bwd=False
+        ),
+        name=kname,
         debug=False,
     )(q, k, v)
     return out, lse_4d.reshape((batch_size, n_heads, seq_len))
@@ -389,14 +518,17 @@ def _attn_bwd_impl(
     in_btd: bool,
     o_btd: bool,
     out_btd: bool,
+    window_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     assert head_dim % 128 == 0 and seq_len <= MAX_SEQ_LEN, (seq_len, head_dim)
+    norm_window = _normalize_window_size(window_size, seq_len)
     strip_b = _pick_strip_b(seq_len)
     hp = _pick_hp(n_heads, _BWD_TARGET_HP)
     lse_rows = seq_len // 128
     inv_sqrt_d = float(1.0 / math.sqrt(head_dim))
     scale_log2e = float(math.log2(math.e) * inv_sqrt_d)
     lse_4d = lse.reshape((batch_size, n_heads, lse_rows, 128))
+    max_qlen = seq_len if norm_window is None else min(seq_len, strip_b + norm_window)
 
     bhtd_spec = pl.BlockSpec((1, hp, seq_len, head_dim), lambda b, h: (b, h, 0, 0))
     btd_spec = pl.BlockSpec((1, seq_len, hp * head_dim), lambda b, h: (b, 0, h))
@@ -414,8 +546,9 @@ def _attn_bwd_impl(
         pltpu.VMEM((head_dim, seq_len), jnp.bfloat16),
         pltpu.VMEM((head_dim, seq_len), jnp.bfloat16),
         pltpu.VMEM((head_dim, seq_len), jnp.float32),
-        pltpu.VMEM((strip_b, seq_len), jnp.bfloat16),
+        pltpu.VMEM((strip_b, max_qlen), jnp.bfloat16),
     )
+    kname = "causal_attn_bwd" if norm_window is None else f"causal_attn_bwd_w{norm_window}"
     return pl.pallas_call(
         functools.partial(
             _bwd_kernel,
@@ -425,6 +558,7 @@ def _attn_bwd_impl(
             strip_b=strip_b,
             inv_sqrt_d=inv_sqrt_d,
             scale_log2e=scale_log2e,
+            window_size=norm_window,
             in_btd=in_btd,
             o_btd=o_btd,
             out_btd=out_btd,
@@ -442,19 +576,23 @@ def _attn_bwd_impl(
             jax.ShapeDtypeStruct(out_shape_tensor, jnp.bfloat16),
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
-        cost_estimate=_causal_strip_cost(batch_size, n_heads, seq_len, head_dim, strip_b, is_bwd=True),
-        name="causal_attn_bwd",
+        cost_estimate=_causal_strip_cost(
+            batch_size, n_heads, seq_len, head_dim, strip_b, window_size=norm_window, is_bwd=True
+        ),
+        name=kname,
         debug=False,
     )(q, k, v, out, do, lse_4d)
 
 
-def attn_fwd(q: jax.Array, k: jax.Array, v: jax.Array) -> tuple[jax.Array, jax.Array]:
+def attn_fwd(
+    q: jax.Array, k: jax.Array, v: jax.Array, *, window_size: int | None = None
+) -> tuple[jax.Array, jax.Array]:
     """Forward causal attention: `(B, H, T, D)` bf16 -> `(out (B, H, T, D) bf16, lse (B, H, T) f32)`."""
     batch_size, n_heads, seq_len, head_dim = q.shape
     return _attn_fwd_impl(
         q, k, v,
         batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
-        in_btd=False, out_btd=False,
+        in_btd=False, out_btd=False, window_size=window_size,
     )
 
 
@@ -465,18 +603,20 @@ def attn_bwd(
     out: jax.Array,
     lse: jax.Array,
     do: jax.Array,
+    *,
+    window_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Backward causal attention: `(B, H, T, D)` bf16 -> `(dq, dk, dv)` in `(B, H, T, D)` bf16."""
     batch_size, n_heads, seq_len, head_dim = q.shape
     return _attn_bwd_impl(
         q, k, v, out, lse, do,
         batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
-        in_btd=False, o_btd=False, out_btd=False,
+        in_btd=False, o_btd=False, out_btd=False, window_size=window_size,
     )
 
 
 def attn_fwd_btd(
-    q: jax.Array, k: jax.Array, v: jax.Array, *, n_heads: int
+    q: jax.Array, k: jax.Array, v: jax.Array, *, n_heads: int, window_size: int | None = None
 ) -> tuple[jax.Array, jax.Array]:
     """Forward causal attention: `(B, T, H*D)` bf16 -> `(out (B, T, H*D) bf16, lse (B, H, T) f32)`."""
     batch_size, seq_len, hidden = q.shape
@@ -485,7 +625,7 @@ def attn_fwd_btd(
     return _attn_fwd_impl(
         q, k, v,
         batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
-        in_btd=True, out_btd=True,
+        in_btd=True, out_btd=True, window_size=window_size,
     )
 
 
@@ -498,6 +638,7 @@ def attn_bwd_btd(
     do: jax.Array,
     *,
     n_heads: int,
+    window_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Backward causal attention: `(B, T, H*D)` bf16 -> `(dq, dk, dv)` in `(B, T, H*D)` bf16."""
     batch_size, seq_len, hidden = q.shape
@@ -506,17 +647,19 @@ def attn_bwd_btd(
     return _attn_bwd_impl(
         q, k, v, out, lse, do,
         batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
-        in_btd=True, o_btd=True, out_btd=True,
+        in_btd=True, o_btd=True, out_btd=True, window_size=window_size,
     )
 
 
-def attn_fwd_hybrid(q: jax.Array, k: jax.Array, v: jax.Array) -> tuple[jax.Array, jax.Array]:
+def attn_fwd_hybrid(
+    q: jax.Array, k: jax.Array, v: jax.Array, *, window_size: int | None = None
+) -> tuple[jax.Array, jax.Array]:
     """Forward causal attention: `(B, H, T, D)` inputs -> `(out (B, T, H*D) bf16, lse (B, H, T) f32)`."""
     batch_size, n_heads, seq_len, head_dim = q.shape
     return _attn_fwd_impl(
         q, k, v,
         batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
-        in_btd=False, out_btd=True,
+        in_btd=False, out_btd=True, window_size=window_size,
     )
 
 
@@ -527,11 +670,13 @@ def attn_bwd_hybrid(
     out: jax.Array,
     lse: jax.Array,
     do: jax.Array,
+    *,
+    window_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Backward causal attention: `(B, H, T, D)` q/k/v/do + `(B, T, H*D)` out -> `(dq, dk, dv)` in `(B, T, H*D)`."""
     batch_size, n_heads, seq_len, head_dim = q.shape
     return _attn_bwd_impl(
         q, k, v, out, lse, do,
         batch_size=batch_size, n_heads=n_heads, seq_len=seq_len, head_dim=head_dim,
-        in_btd=False, o_btd=True, out_btd=True,
+        in_btd=False, o_btd=True, out_btd=True, window_size=window_size,
     )

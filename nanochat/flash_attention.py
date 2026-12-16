@@ -429,7 +429,7 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
     if resolved == "btd":
         @torch.tpu.pallas.jax_op("nanochat::causal_attn_fwd_btd")
         def _fwd_op(
-            q: jax.Array, k: jax.Array, v: jax.Array
+            q: jax.Array, k: jax.Array, v: jax.Array, *, window_size: int = -1
         ) -> tuple[jax.Array, jax.Array]:
             B, T, H, D = q.shape
             out, lse = attn_fwd_btd(
@@ -437,6 +437,7 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
                 k.reshape(B, T, H * D),
                 v.reshape(B, T, H * D),
                 n_heads=H,
+                window_size=None if window_size < 0 else window_size,
             )
             return out.reshape(B, T, H, D), lse
 
@@ -448,6 +449,8 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
             out: jax.Array,
             lse: jax.Array,
             do: jax.Array,
+            *,
+            window_size: int = -1,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             B, T, H, D = q.shape
             dq, dk, dv = attn_bwd_btd(
@@ -458,6 +461,7 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
                 lse,
                 do.reshape(B, T, H * D),
                 n_heads=H,
+                window_size=None if window_size < 0 else window_size,
             )
             return (
                 dq.reshape(B, T, H, D),
@@ -467,13 +471,14 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
     elif resolved == "hybrid":
         @torch.tpu.pallas.jax_op("nanochat::causal_attn_fwd_hybrid")
         def _fwd_op(
-            q: jax.Array, k: jax.Array, v: jax.Array
+            q: jax.Array, k: jax.Array, v: jax.Array, *, window_size: int = -1
         ) -> tuple[jax.Array, jax.Array]:
             B, T, H, D = q.shape
             out, lse = attn_fwd_hybrid(
                 jnp.transpose(q, (0, 2, 1, 3)),
                 jnp.transpose(k, (0, 2, 1, 3)),
                 jnp.transpose(v, (0, 2, 1, 3)),
+                window_size=None if window_size < 0 else window_size,
             )
             return out.reshape(B, T, H, D), lse
 
@@ -485,6 +490,8 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
             out: jax.Array,
             lse: jax.Array,
             do: jax.Array,
+            *,
+            window_size: int = -1,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             B, T, H, D = q.shape
             dq, dk, dv = attn_bwd_hybrid(
@@ -494,6 +501,7 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
                 out.reshape(B, T, H * D),
                 lse,
                 jnp.transpose(do, (0, 2, 1, 3)),
+                window_size=None if window_size < 0 else window_size,
             )
             return (
                 dq.reshape(B, T, H, D),
@@ -504,12 +512,13 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
         # Legacy WS13 baseline: (B, T, H, D) <-> (B, H, T, D) transposes inside jax_op.
         @torch.tpu.pallas.jax_op("nanochat::causal_attn_fwd")
         def _fwd_op(
-            q: jax.Array, k: jax.Array, v: jax.Array
+            q: jax.Array, k: jax.Array, v: jax.Array, *, window_size: int = -1
         ) -> tuple[jax.Array, jax.Array]:
             out, lse = attn_fwd(
                 jnp.transpose(q, (0, 2, 1, 3)),
                 jnp.transpose(k, (0, 2, 1, 3)),
                 jnp.transpose(v, (0, 2, 1, 3)),
+                window_size=None if window_size < 0 else window_size,
             )
             return jnp.transpose(out, (0, 2, 1, 3)), lse
 
@@ -521,6 +530,8 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
             out: jax.Array,
             lse: jax.Array,
             do: jax.Array,
+            *,
+            window_size: int = -1,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             dq, dk, dv = attn_bwd(
                 jnp.transpose(q, (0, 2, 1, 3)),
@@ -529,6 +540,7 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
                 jnp.transpose(out, (0, 2, 1, 3)),
                 lse,
                 jnp.transpose(do, (0, 2, 1, 3)),
+                window_size=None if window_size < 0 else window_size,
             )
             return (
                 jnp.transpose(dq, (0, 2, 1, 3)),
@@ -540,26 +552,35 @@ def _get_tpu_causal_attn_ops(layout: str | None = None):
     return _fwd_op, _bwd_op
 
 
+def _use_tpu_causal_attn_window() -> bool:
+    """Whether banded sliding-window S layers route to the custom TPU Pallas strip kernel."""
+    val = _optional_bool_env("NANOCHAT_TPU_CAUSAL_ATTN_WINDOW", default=True)
+    return True if val is None else val
+
+
 class _TpuCausalAttnFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v):
+    def forward(ctx, q, k, v, window_size: int = -1):
         layout = _get_tpu_causal_attn_layout(n_heads=q.size(2))
         fwd_op, _ = _get_tpu_causal_attn_ops(layout)
         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
-        out, lse = fwd_op(qc, kc, vc)
+        eff_window = -1 if (window_size < 0 or window_size >= qc.size(1)) else int(window_size)
+        out, lse = fwd_op(qc, kc, vc, window_size=eff_window)
         ctx.save_for_backward(qc, kc, vc, out, lse)
         ctx.layout = layout
+        ctx.window_size = eff_window
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
         q, k, v, out, lse = ctx.saved_tensors
         _, bwd_op = _get_tpu_causal_attn_ops(ctx.layout)
-        return bwd_op(q, k, v, out, lse, grad_out.contiguous())
+        dq, dk, dv = bwd_op(q, k, v, out, lse, grad_out.contiguous(), window_size=ctx.window_size)
+        return dq, dk, dv, None
 
 
 def _can_use_tpu_causal_attn(q, k, v, causal, window_size):
-    """Check runtime compatibility with the custom full-causal TPU Pallas attention kernel."""
+    """Check runtime compatibility with the custom TPU Pallas causal/sliding-window kernel."""
     if not USE_TPU_CAUSAL_ATTN or not HAS_TPU_CAUSAL_ATTN or not causal:
         return False
     if q.device.type != "tpu" or k.device.type != "tpu" or v.device.type != "tpu":
@@ -574,7 +595,9 @@ def _can_use_tpu_causal_attn(q, k, v, causal, window_size):
     if D != 128 or Tq < 128 or Tq > 2048 or (Tq % 128) != 0:
         return False
     window = window_size[0]
-    return window < 0 or window >= Tq
+    if window < 0 or window >= Tq:
+        return True
+    return _use_tpu_causal_attn_window() and window > 0 and (window % 128) == 0
 
 
 # =============================================================================
@@ -936,7 +959,7 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
         return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
 
     if _can_use_tpu_causal_attn(q, k, v, causal, window_size):
-        return _TpuCausalAttnFn.apply(q, k, v)
+        return _TpuCausalAttnFn.apply(q, k, v, int(window_size[0]))
 
     if _can_use_splash_for_tensors(q, k, v):
         return _splash_attention(q, k, v, causal=causal, window_size=window_size)
