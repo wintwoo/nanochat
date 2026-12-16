@@ -197,6 +197,14 @@ A single **Cloud TPU v6e (Trillium)** chip contains three distinct engines sitti
   - Notice the split between **configuration/batch changes** (blue: `WS1 ga 1→4` `+9.72 pp`, `WS1 SSSL→L` `+2.04 pp*`, `262k→524k` `+1.70 pp`) and **pure code/flag optimizations** (green: `P3 Splash` + `WS1 CE=2048` through `WS13b` total **`+12.94 pp`**—`+11.90 pp` on 8-chip `v6e-8`!).
 - **Panel B (Same-Session Deltas)** shows *every* kept gain (solid green/blue)—including **WS13c's** `+3.74` (`d12`), `+5.54` (`d24 262k SSSL`), and `+6.05 pp` (`d24 524k SSSL`) jumps—alongside *every* negative regression and reverted/guarded probe (hatched red, **not** included in the final stack), each measured strictly against its own same-session baseline.
 
+### Figure 1b: Default Speedrun (`d24 SSSL`, 1.38B) — Pure-Delta MFU Waterfall & Throughput Check
+
+![Nanochat d24 SSSL default speedrun MFU waterfall and throughput comparison](figures/mfu_incremental_d24_sssl.png)
+
+**Why a dedicated `d24 SSSL` chart matters**: Both NVIDIA's [runs/speedrun.sh](../runs/speedrun.sh#L67) and our Cloud TPU [runs/speedrun_tpu_v6e.sh](../runs/speedrun_tpu_v6e.sh#L70-L74) default to **`--depth=24 --window-pattern=SSSL`** (`18` sliding-window `S@512` layers + `6` full-context `L` layers, `524k` tok/step).
+- **Panel A (Pure-Delta Waterfall)** tracks `d24 SSSL` from `17.96%` (`P3 Base`, `v6e-4`) through `P3 Splash` (`+1.04`), `4→8` chip scaling at `ga=1` (`-2.05`), `WS1 CE=2048` (`+0.60`), `WS1–WS7` (`+12.14` to `29.69%` at `524k`), `WS8–WS13b` (`+3.46` to `33.15%`, where WS13/13b accelerated only the `6/24` `L` layers), and finally **WS13c's banded `S`-layer Pallas kernel (`+6.05 pp`)** to **`39.20%` MFU (`869.56 ms`, `602.9k tok/s`)**.
+- **Panel C (Throughput Reality Check)** resolves the `SSSL` vs. `L` FLOP-formula quirk: because `GPT.estimate_flops()` credits `d24 SSSL` with `4.775 GFLOP/tok` vs. `5.285 GFLOP/tok` for `d24 L` (`-9.65%`), **WS13c `d24 SSSL` now runs faster wall-clock (`602.9k tok/s` / `869.6 ms` at `524k`; `578.6k tok/s` / `453.1 ms` at `262k`) than WS13b `d24 L` (`590.7k tok/s` / `887.6 ms` at `524k`)** even though its reported MFU percentage (`39.20%`) sits below `d24 L`'s `42.51%`.
+
 ### Figure 2: Trajectory Across Model Sizes & What Dropped Under the Hood
 
 ![MFU trajectory across model sizes and d24 system bottlenecks](figures/mfu_models_and_bottlenecks.png)
