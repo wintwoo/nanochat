@@ -462,6 +462,19 @@ use_tpu_fused_final_opt = (
     and optimizer._use_compiled_tpu_step()
     and os.environ.get("NANOCHAT_TPU_FUSED_FINAL_OPT", "1").strip().lower() not in ("0", "false", "no", "off")
 )
+# WS13e: Defer embedding backward scatters across ga micro-steps into ONE consolidated
+# embedding_dense_backward per table inside the final fused micro-step, eliminating
+# (ga - 1) * n_emb_tables TC scatter_custom_fusion kernels and [V, C] pre-scatter copies.
+_tpu_defer_env = os.environ.get("NANOCHAT_TPU_DEFERRED_EMB_SCATTER", "").strip().lower()
+use_tpu_deferred_emb_scatter = (
+    use_tpu_fused_final_opt
+    and grad_accum_steps > 1
+    and (
+        _tpu_defer_env in ("1", "true", "yes", "on")
+        if _tpu_defer_env
+        else (3 <= grad_accum_steps <= 8)
+    )
+)
 if use_tpu_compiled_grad_accum:
     _tpu_inv_ga = 1.0 / grad_accum_steps
     if use_tpu_fused_final_opt:
@@ -482,58 +495,93 @@ if use_tpu_compiled_grad_accum:
     )
     _tpu_has_fp32_acc_upcast = any(_tpu_fp32_acc_mask)
 
-    if not (use_tpu_fused_final_opt and grad_accum_steps == 1):
+    if use_tpu_deferred_emb_scatter:
+        _tpu_emb_param_order = [orig_model.transformer.wte.weight] + [
+            orig_model.value_embeds[str(i)].weight
+            for i in range(orig_model.config.n_layer)
+            if str(i) in orig_model.value_embeds
+        ]
+        _tpu_emb_id_to_slot = {id(p): slot for slot, p in enumerate(_tpu_emb_param_order)}
+        _tpu_n_emb = len(_tpu_emb_param_order)
+        _tpu_emb_num_weights = tuple(p.size(0) for p in _tpu_emb_param_order)
+        _tpu_emb_dims = tuple(p.size(1) for p in _tpu_emb_param_order)
+        _tpu_non_emb_params = []
+        _tpu_param_sources = []
+        for p in _tpu_train_params:
+            slot = _tpu_emb_id_to_slot.get(id(p))
+            if slot is None:
+                _tpu_param_sources.append((False, len(_tpu_non_emb_params)))
+                _tpu_non_emb_params.append(p)
+            else:
+                _tpu_param_sources.append((True, slot))
+        _tpu_non_emb_params = tuple(_tpu_non_emb_params)
+        _tpu_n_non_emb = len(_tpu_non_emb_params)
+        _tpu_non_emb_fp32_acc_mask = tuple(
+            (id(p) in _muon_param_ids and p.dtype != torch.float32) for p in _tpu_non_emb_params
+        )
+
         @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
         def _tpu_micro_step_first(x_, y_):
-            loss_ = orig_model(x_, y_)
-            scaled_ = loss_ * _tpu_inv_ga if grad_accum_steps > 1 else loss_
-            grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
-            if grad_accum_steps > 1 and _tpu_has_fp32_acc_upcast:
-                grads_ = tuple(g_.float() if up else g_ for g_, up in zip(grads_, _tpu_fp32_acc_mask))
-            return loss_.detach(), grads_
-    else:
-        _tpu_micro_step_first = None
-
-    if grad_accum_steps > 1 and not (use_tpu_fused_final_opt and grad_accum_steps == 2):
-        @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
-        def _tpu_micro_step_accum(x_, y_, acc_grads_):
-            loss_ = orig_model(x_, y_)
+            emb_acts_ = []
+            loss_ = orig_model(x_, y_, emb_out_list=emb_acts_)
             scaled_ = loss_ * _tpu_inv_ga
-            grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
-            for a_, g_, up in zip(acc_grads_, grads_, _tpu_fp32_acc_mask):
-                a_.add_(g_.float() if up else g_)
-            return loss_.detach()
-    else:
-        _tpu_micro_step_accum = None
-
-    if use_tpu_fused_final_opt:
-        if grad_accum_steps > 1:
-            def _tpu_micro_step_final_and_step_fn(x_, y_, acc_grads_, flat_params_, flat_states_, hparams_dev_, rank_t_):
-                loss_ = orig_model(x_, y_)
-                scaled_ = loss_ * _tpu_inv_ga
-                grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
-                # Mutate acc_grads_ in-place (discarded after this step) so XLA can alias/donate
-                # embedding accumulation buffers into scatter_custom_fusion without pre-scatter copies.
-                final_grads_ = tuple(
-                    a_.add_(g_.float() if up else g_)
-                    for a_, g_, up in zip(acc_grads_, grads_, _tpu_fp32_acc_mask)
+            all_g_ = torch.autograd.grad(scaled_, (*_tpu_non_emb_params, *emb_acts_))
+            non_emb_g_ = all_g_[:_tpu_n_non_emb]
+            if _tpu_has_fp32_acc_upcast:
+                non_emb_g_ = tuple(
+                    g_.float() if up else g_ for g_, up in zip(non_emb_g_, _tpu_non_emb_fp32_acc_mask)
                 )
-                with torch.no_grad():
-                    MuonAdamW._run_tpu_step_in_graph(
-                        flat_params_, final_grads_, flat_states_, hparams_dev_, rank_t_,
-                        _tpu_opt_specs, ddp_world_size, _tpu_opt_pg,
-                    )
-                return loss_.detach()
+            emb_act_g_ = all_g_[_tpu_n_non_emb:]
+            return loss_.detach(), non_emb_g_, emb_act_g_
+
+        if grad_accum_steps > 2:
+            @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
+            def _tpu_micro_step_accum(x_, y_, acc_grads_):
+                emb_acts_ = []
+                loss_ = orig_model(x_, y_, emb_out_list=emb_acts_)
+                scaled_ = loss_ * _tpu_inv_ga
+                all_g_ = torch.autograd.grad(scaled_, (*_tpu_non_emb_params, *emb_acts_))
+                for a_, g_, up in zip(acc_grads_, all_g_[:_tpu_n_non_emb], _tpu_non_emb_fp32_acc_mask):
+                    a_.add_(g_.float() if up else g_)
+                return loss_.detach(), all_g_[_tpu_n_non_emb:]
         else:
-            def _tpu_micro_step_final_and_step_fn(x_, y_, flat_params_, flat_states_, hparams_dev_, rank_t_):
-                loss_ = orig_model(x_, y_)
-                grads_ = torch.autograd.grad(loss_, _tpu_train_params)
-                with torch.no_grad():
-                    MuonAdamW._run_tpu_step_in_graph(
-                        flat_params_, grads_, flat_states_, hparams_dev_, rank_t_,
-                        _tpu_opt_specs, ddp_world_size, _tpu_opt_pg,
+            _tpu_micro_step_accum = None
+
+        def _tpu_micro_step_final_and_step_fn(
+            x_, y_, acc_grads_, saved_idxs_, saved_emb_act_grads_, flat_params_, flat_states_, hparams_dev_, rank_t_
+        ):
+            emb_acts_ = []
+            loss_ = orig_model(x_, y_, emb_out_list=emb_acts_)
+            scaled_ = loss_ * _tpu_inv_ga
+            all_g_ = torch.autograd.grad(scaled_, (*_tpu_non_emb_params, *emb_acts_))
+            final_non_emb_ = tuple(
+                a_.add_(g_.float() if up else g_)
+                for a_, g_, up in zip(acc_grads_, all_g_[:_tpu_n_non_emb], _tpu_non_emb_fp32_acc_mask)
+            )
+            last_emb_act_g_ = all_g_[_tpu_n_non_emb:]
+            all_idx_ = torch.cat((*saved_idxs_, x_), dim=0).reshape(-1)
+            emb_w_grads_ = []
+            for slot in range(_tpu_n_emb):
+                d_emb_all_ = torch.cat(
+                    [saved_emb_act_grads_[m * _tpu_n_emb + slot] for m in range(grad_accum_steps - 1)]
+                    + [last_emb_act_g_[slot]],
+                    dim=0,
+                ).reshape(-1, _tpu_emb_dims[slot])
+                emb_w_grads_.append(
+                    torch.ops.aten.embedding_dense_backward(
+                        d_emb_all_, all_idx_, _tpu_emb_num_weights[slot], -1, False
                     )
-                return loss_.detach()
+                )
+            final_grads_ = tuple(
+                emb_w_grads_[idx_] if is_emb_ else final_non_emb_[idx_]
+                for is_emb_, idx_ in _tpu_param_sources
+            )
+            with torch.no_grad():
+                MuonAdamW._run_tpu_step_in_graph(
+                    flat_params_, final_grads_, flat_states_, hparams_dev_, rank_t_,
+                    _tpu_opt_specs, ddp_world_size, _tpu_opt_pg,
+                )
+            return loss_.detach()
 
         if ddp_world_size > 1:
             _tpu_micro_step_final_and_step_fn = _spmd_safe_decorator(_tpu_micro_step_final_and_step_fn)
@@ -541,7 +589,66 @@ if use_tpu_compiled_grad_accum:
             _tpu_micro_step_final_and_step_fn, backend="tpu", dynamic=False, fullgraph=True
         )
     else:
-        _tpu_micro_step_final_and_step = None
+        if not (use_tpu_fused_final_opt and grad_accum_steps == 1):
+            @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
+            def _tpu_micro_step_first(x_, y_):
+                loss_ = orig_model(x_, y_)
+                scaled_ = loss_ * _tpu_inv_ga if grad_accum_steps > 1 else loss_
+                grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
+                if grad_accum_steps > 1 and _tpu_has_fp32_acc_upcast:
+                    grads_ = tuple(g_.float() if up else g_ for g_, up in zip(grads_, _tpu_fp32_acc_mask))
+                return loss_.detach(), grads_
+        else:
+            _tpu_micro_step_first = None
+
+        if grad_accum_steps > 1 and not (use_tpu_fused_final_opt and grad_accum_steps == 2):
+            @torch.compile(backend="tpu", dynamic=False, fullgraph=True)
+            def _tpu_micro_step_accum(x_, y_, acc_grads_):
+                loss_ = orig_model(x_, y_)
+                scaled_ = loss_ * _tpu_inv_ga
+                grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
+                for a_, g_, up in zip(acc_grads_, grads_, _tpu_fp32_acc_mask):
+                    a_.add_(g_.float() if up else g_)
+                return loss_.detach()
+        else:
+            _tpu_micro_step_accum = None
+
+        if use_tpu_fused_final_opt:
+            if grad_accum_steps > 1:
+                def _tpu_micro_step_final_and_step_fn(x_, y_, acc_grads_, flat_params_, flat_states_, hparams_dev_, rank_t_):
+                    loss_ = orig_model(x_, y_)
+                    scaled_ = loss_ * _tpu_inv_ga
+                    grads_ = torch.autograd.grad(scaled_, _tpu_train_params)
+                    # Mutate acc_grads_ in-place (discarded after this step) so XLA can alias/donate
+                    # embedding accumulation buffers into scatter_custom_fusion without pre-scatter copies.
+                    final_grads_ = tuple(
+                        a_.add_(g_.float() if up else g_)
+                        for a_, g_, up in zip(acc_grads_, grads_, _tpu_fp32_acc_mask)
+                    )
+                    with torch.no_grad():
+                        MuonAdamW._run_tpu_step_in_graph(
+                            flat_params_, final_grads_, flat_states_, hparams_dev_, rank_t_,
+                            _tpu_opt_specs, ddp_world_size, _tpu_opt_pg,
+                        )
+                    return loss_.detach()
+            else:
+                def _tpu_micro_step_final_and_step_fn(x_, y_, flat_params_, flat_states_, hparams_dev_, rank_t_):
+                    loss_ = orig_model(x_, y_)
+                    grads_ = torch.autograd.grad(loss_, _tpu_train_params)
+                    with torch.no_grad():
+                        MuonAdamW._run_tpu_step_in_graph(
+                            flat_params_, grads_, flat_states_, hparams_dev_, rank_t_,
+                            _tpu_opt_specs, ddp_world_size, _tpu_opt_pg,
+                        )
+                    return loss_.detach()
+
+            if ddp_world_size > 1:
+                _tpu_micro_step_final_and_step_fn = _spmd_safe_decorator(_tpu_micro_step_final_and_step_fn)
+            _tpu_micro_step_final_and_step = torch.compile(
+                _tpu_micro_step_final_and_step_fn, backend="tpu", dynamic=False, fullgraph=True
+            )
+        else:
+            _tpu_micro_step_final_and_step = None
 
 # Go!
 while True:
@@ -672,22 +779,41 @@ while True:
         flat_params, flat_states, rank_t = optimizer.get_tpu_step_flat_tensors(ddp_rank, ddp_world_size)
         hparams_dev = optimizer._pack_hparams(increment_adamw_steps=True)
         acc_grads = None
+        saved_idxs = []
+        saved_emb_act_grads = []
         for micro_step in range(grad_accum_steps):
             if micro_step == grad_accum_steps - 1:
                 if grad_accum_steps == 1:
                     train_loss = _tpu_micro_step_final_and_step(
                         x, y, flat_params, flat_states, hparams_dev, rank_t
                     )
+                elif use_tpu_deferred_emb_scatter:
+                    train_loss = _tpu_micro_step_final_and_step(
+                        x, y, acc_grads, tuple(saved_idxs), tuple(saved_emb_act_grads),
+                        flat_params, flat_states, hparams_dev, rank_t
+                    )
                 else:
                     train_loss = _tpu_micro_step_final_and_step(
                         x, y, acc_grads, flat_params, flat_states, hparams_dev, rank_t
                     )
             elif micro_step == 0:
-                train_loss, acc_grads = _tpu_micro_step_first(x, y)
+                if use_tpu_deferred_emb_scatter:
+                    train_loss, acc_grads, emb_act_g = _tpu_micro_step_first(x, y)
+                    saved_idxs.append(x)
+                    saved_emb_act_grads.extend(emb_act_g)
+                else:
+                    train_loss, acc_grads = _tpu_micro_step_first(x, y)
             else:
-                train_loss = _tpu_micro_step_accum(x, y, acc_grads)
+                if use_tpu_deferred_emb_scatter:
+                    train_loss, emb_act_g = _tpu_micro_step_accum(x, y, acc_grads)
+                    saved_idxs.append(x)
+                    saved_emb_act_grads.extend(emb_act_g)
+                else:
+                    train_loss = _tpu_micro_step_accum(x, y, acc_grads)
             x, y, dataloader_state_dict = next(train_loader)
         acc_grads = None
+        saved_idxs.clear()
+        saved_emb_act_grads.clear()
     elif use_tpu_compiled_grad_accum:
         acc_grads = None
         for micro_step in range(grad_accum_steps):

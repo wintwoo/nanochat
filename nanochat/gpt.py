@@ -533,7 +533,7 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
-    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean', emb_out_list=None):
         B, T = idx.size()
 
         # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
@@ -552,6 +552,8 @@ class GPT(nn.Module):
 
         # Embed the tokens
         x = self.transformer.wte(idx) # embed current token
+        if emb_out_list is not None:
+            emb_out_list.append(x)
         x = x.to(COMPUTE_DTYPE) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
         x = norm(x)
 
@@ -581,7 +583,13 @@ class GPT(nn.Module):
         x_backout = None
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
+            if str(i) in self.value_embeds:
+                ve_raw = self.value_embeds[str(i)](idx)
+                if emb_out_list is not None:
+                    emb_out_list.append(ve_raw)
+                ve = ve_raw.to(x.dtype)
+            else:
+                ve = None
             x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
             if i == backout_layer:
                 x_backout = x
@@ -661,7 +669,13 @@ class GPT(nn.Module):
         out_kv = []
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
+            if str(i) in self.value_embeds:
+                ve_raw = self.value_embeds[str(i)](idx)
+                if emb_out_list is not None:
+                    emb_out_list.append(ve_raw)
+                ve = ve_raw.to(x.dtype)
+            else:
+                ve = None
             if use_paged:
                 layer_cache = (None, None, cache_seqlens, kv_buffers[i], page_indices, page_size)
                 x, (new_kv_pages_i,) = block(x, ve, cos_sin, self.window_sizes[i], layer_cache)
