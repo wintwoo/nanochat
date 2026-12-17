@@ -669,13 +669,7 @@ class GPT(nn.Module):
         out_kv = []
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            if str(i) in self.value_embeds:
-                ve_raw = self.value_embeds[str(i)](idx)
-                if emb_out_list is not None:
-                    emb_out_list.append(ve_raw)
-                ve = ve_raw.to(x.dtype)
-            else:
-                ve = None
+            ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
             if use_paged:
                 layer_cache = (None, None, cache_seqlens, kv_buffers[i], page_indices, page_size)
                 x, (new_kv_pages_i,) = block(x, ve, cos_sin, self.window_sizes[i], layer_cache)
