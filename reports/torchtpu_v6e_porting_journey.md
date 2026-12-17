@@ -10,7 +10,7 @@
 
 Between **November 20 and December 17, 2026**, we ported `nanochat`—a minimal, single-node PyTorch LLM training and inference harness originally built for 8×H100 GPUs—onto **Cloud TPU v6e (Trillium)** and tuned it across **Phases 1–3.8 (Workstreams 1–14, plus negative probes WS12b–WS12d & Probe #4)**.
 
-On our primary `1.38B`-parameter benchmark model (`d24`), measured **BF16 Model FLOPs Utilization (MFU)** climbed from **16.95%** (first unoptimized 8-chip run) to **43.42%** at `262k` and **47.42%** at `524k` (`659.0k tok/s`) on full-context `L` layers—while our default **`SSSL` speedrun** (`524k`) reached **`43.97%` MFU (`676.3k tok/s`**, faster in wall time than `d24 L`, with `262k SSSL` at `40.89%`!) and `d12 SSSL` crossed **30% MFU** at **`30.11%` (`2.91M tok/s`)**.
+On our primary `1.38B`-parameter benchmark model (`d24`), measured **BF16 Model FLOPs Utilization (MFU)** climbed from **16.95%** (first unoptimized 8-chip run) to **43.42%** at `262k` and **47.42%** at `524k` (`659.0k tok/s`) on full-context `L` layers—while our default **`SSSL` speedrun** (`524k`) reached **`43.97%`–`44.08%` MFU (`676–678k tok/s`**, faster in wall time than `d24 L`, with `262k SSSL` at `40.89%`!) and `d12 SSSL` crossed **30% MFU** at **`30.11%` (`2.91M tok/s`)**. To validate the entire stack end-to-end, we ran the **full default `d24 SSSL` speedrun** (`runs/speedrun_tpu_v6e.sh`) on `wwoo-v6e-8`: it completed in **`3h 51m 36s`** wall time (`160.38m` `base_train` across `11,136` steps at `~44.08%` MFU → Val BPB **`0.715351`**, CORE **`0.2654`** / `base_eval` **`0.2543`** → `12.49m` `chat_sft` → **`0.2320` ChatCORE** across ARC-Easy/Challenge, MMLU, HumanEval, and GSM8K).
 
 | Workload | Starting Point | Final (WS14) | Throughput Change | Peak HBM / `31.24 GiB` |
 | :--- | :--- | :--- | :--- | :--- |
@@ -511,6 +511,15 @@ Before authoring a custom attention kernel, we tested three intuitive low-effort
   - **`d24 262k SSSL`**: **`416.82 ms`** (**`40.89%` MFU**, **`628.9k tok/s`**).
   - **`d12 262k SSSL`**: `95.19 →` **`90.07 ms`** (**`-5.12 ms`**, **`+1.62 pp`**, **`30.11%` MFU**, **`2.91M tok/s`**—crossing 30% MFU!).
 
+#### Full End-to-End Default `d24 SSSL` Speedrun (`wwoo-v6e-8`, Dec 17)
+- **What we ran**: The full default `runs/speedrun_tpu_v6e.sh` pipeline (`--depth=24 --window-pattern=SSSL --target-param-data-ratio=8 --device-batch-size=4 --total-batch-size=524288`, `NPROC_PER_NODE=8`, commit `f8fe4c0`, W&B run `v6e-8-d24-sssl-speedrun-20261217-1626`) from BPE tokenizer training through `base_train`, `base_eval`, `chat_sft`, and the full `chat_eval` suite.
+- **One real-world bug caught at step 2,000**: Our initial launch hit a `NameError: name 'emb_out_list' is not defined` inside `GPT.forward_decode()` when step 2,000 triggered `--sample-every=2000` autoregressive decode sampling (WS13e's `edit_file` had replaced a duplicate `value_embeds` line in both `forward()` and `forward_decode()`). We fixed it in commit `f8fe4c0`, verified `9 passed, 1 skipped` in [tests/test_engine.py](../tests/test_engine.py), and relaunched cleanly (`job-20261217052736-7d08be`).
+- **End-to-end outcome (`exit_code: 0`, total wall time `3h 51m 36s`)**:
+  - **`base_train` (`11,136` steps)**: Finished in **`160.38 min` (`2h 40m 23s`)** at rock-steady **`~773.3 ms/step`** (**`678.0k tok/s`**, **`~44.08%` BF16 MFU** from step 800 through step 11,136). Validation BPB fell smoothly from `3.1689` (step 0) → `0.8365` (2k) → `0.8050` (4k) → `0.7701` (6k) → `0.7438` (8k) → `0.7233` (10k) → **`0.715351`** (11,136), while CORE climbed `0.1803` (2k) → `0.1915` (4k) → `0.2212` (6k) → `0.2418` (8k) → `0.2551` (10k) → **`0.2654`** (11,136).
+  - **`base_eval`**: `train bpb: 0.714443`, `val bpb: 0.712606`, full `base_eval` **CORE: `0.2543`**.
+  - **`chat_sft` (`932` steps)**: Finished in **`12.49 min`** at **`~812 ms/step`** (**`645.6k tok/s`**, **`~41.98%` MFU**); Validation BPB dropped `0.4389` → **`0.2712`**.
+  - **Full `chat_eval`**: **ARC-Easy `62.96%`** (`1496/2376`), **ARC-Challenge `50.43%`** (`591/1172`), **MMLU `36.63%`** (`5143/14042`), **HumanEval `13.41%`** (`22/164`), **GSM8K `2.58%`** (`34/1319`), and **`ChatCORE: 0.2320`**.
+
 ---
 
 ## Part 5 — Where the Time Goes Now & What's Next
@@ -531,10 +540,9 @@ On a post-WS13b `d24 bs=4 ga=4 L` step (`460.45 ms` 8-rank mean), **half** of wa
 
 *(See Section 5.12 of [torchtpu_v6e_porting_report.md](./torchtpu_v6e_porting_report.md#512-identified-optimization-opportunities--follow-up-catalog-post-ws13) for the complete catalog, including decode levers and low-priority kernel notes.)*
 
-1. **WS14 — Fused Pallas `chunked_ce` (`24.36 ms` rk0)**: `chunked_ce.py` spans `19.47 ms` of matmuls (`14.37 ms` 100%-MXU floor on `d24 262k`) + `3.93 ms` softmax/reduce + `0.83 ms` `to_copy` with `2.52 MiB` VREG spilling; roofline-checked headroom is **`-6–10 ms`** (`262k`) / **`-12–20 ms`** (`524k`, `→ ~46.9%–47.4%` L / `~43.7%–44.2%` SSSL) and larger share on `d12`.
-2. **WS15 (`d32`-only) — Re-test `FUSED_FINAL_OPT=1` + Bundle 2 *without* remat**: Pre-WS13 `d32` missed by only `0.56 GiB` (`31.80 > 31.24 GiB`), and WS13 saved `1.18 GiB` on `d24`—`d32` may now fit without activation checkpointing (projected `35.16% → ~36.7%–37.2%` MFU).
-3. **Host gaps / `as_strided` / CPU pinning (`~15 ms` gaps + `7 ms` `barrier-cores`)**: Remove the 4 tiny `tt_jit_execute_as_strided` dispatches and pin per-rank CPU cores to trim rank-skew jitter (`-5–10 ms` est.).
-4. **Decode & Phase 4 (Ironwood)**: In decode, three Phase 3 levers remain (fusing a multi-step on-device decode loop to cut `1.38–1.39 ms/step` host sync, `512`-token ring buffers / active-page windows for `S` layers, and pre-casting remaining FP32 eval weights to BF16). In Phase 4 on **TPU7x (Ironwood)**, port `nanochat/fp8.py` by replacing `amax.double()` (line 97) with `float32`, bypassing `_to_col_major()` / `go_fp8.t().contiguous()`, and verifying `torch._scaled_mm` lowering[^11][^12].
+1. **WS15 (`d32`-only) — Re-test `FUSED_FINAL_OPT=1` + Bundle 2 *without* remat**: Pre-WS13 `d32` missed by only `0.56 GiB` (`31.80 > 31.24 GiB`), and WS13 saved `1.18 GiB` on `d24`—`d32` may now fit without activation checkpointing (projected `35.16% → ~36.7%–37.2%` MFU).
+2. **Remaining host gaps & `as_strided` cleanup**: Isolate and remove the 4 tiny `~8.4–8.7 µs` `tt_jit_execute_as_strided` dispatches preceding each micro-step, and re-profile post-WS14 `d24` with XProf step markers to measure the new `loop fusion` / `data formatting` breakdown.
+3. **Decode & Phase 4 (Ironwood)**: In decode, three Phase 3 levers remain (fusing a multi-step on-device decode loop to cut `1.38–1.39 ms/step` host sync, `512`-token ring buffers / active-page windows for `S` layers, and pre-casting remaining FP32 eval weights to BF16). In Phase 4 on **TPU7x (Ironwood)**, port `nanochat/fp8.py` by replacing `amax.double()` (line 97) with `float32`, bypassing `_to_col_major()` / `go_fp8.t().contiguous()`, and verifying `torch._scaled_mm` lowering[^11][^12].
 
 ---
 
