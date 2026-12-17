@@ -8,17 +8,17 @@
 
 ## Executive Summary
 
-Between **November 20 and December 17, 2026**, we ported `nanochat`—a minimal, single-node PyTorch LLM training and inference harness originally built for 8×H100 GPUs—onto **Cloud TPU v6e (Trillium)** and tuned it across **Phases 1–3.8 (Workstreams 1–13c, plus negative probes WS12b–WS12d)**.
+Between **November 20 and December 17, 2026**, we ported `nanochat`—a minimal, single-node PyTorch LLM training and inference harness originally built for 8×H100 GPUs—onto **Cloud TPU v6e (Trillium)** and tuned it across **Phases 1–3.8 (Workstreams 1–13d, plus negative probes WS12b–WS12d & Probe #4)**.
 
-On our primary `1.38B`-parameter benchmark model (`d24`), measured **BF16 Model FLOPs Utilization (MFU)** climbed from **16.95%** (first unoptimized 8-chip run) to **40.81%** at `262k` and **42.51%** at `524k` (`590.7k tok/s`) on full-context `L` layers—while our default **`SSSL` speedrun** (`524k`) broke **`600k tok/s`** (**`602.9k tok/s`**, **`39.20%` MFU**, faster in wall time than `d24 L`!) and `d12 SSSL` jumped to **`25.41%` MFU (`2.46M tok/s`)**.
+On our primary `1.38B`-parameter benchmark model (`d24`), measured **BF16 Model FLOPs Utilization (MFU)** climbed from **16.95%** (first unoptimized 8-chip run) to **42.16%** at `262k` and **44.50%** at `524k` (`618.3k tok/s`) on full-context `L` layers—while our default **`SSSL` speedrun** (`524k`) crossed **41% MFU** at **`41.19%` MFU (`633.5k tok/s`**, faster in wall time than `d24 L`!) and `d12 SSSL` jumped to **`28.35%` MFU (`2.74M tok/s`)**.
 
-| Workload | Starting Point | Final (WS13b / WS13c) | Throughput Change | Peak HBM / `31.24 GiB` |
+| Workload | Starting Point | Final (WS13d + Dual-SC AG) | Throughput Change | Peak HBM / `31.24 GiB` |
 | :--- | :--- | :--- | :--- | :--- |
-| **`d24` `L` (`1.384B`, `524k` tok/step, `v6e-8`)** | `32.83%` MFU (`1,149.3 ms`, WS7) | **`42.51%` MFU (`887.6 ms`, WS13b)** | `456.2k → 590.7k tok/s` (`+29.5%`) | Fits with `FUSED=1` |
-| **`d24` `L` (`1.384B`, `262k` tok/step, `v6e-8`)** | `29.31%` MFU (`643.6 ms`, WS1)\* | **`40.81%` MFU (`462.2 ms`, WS13b)** | `407.3k → 567.1k tok/s` (`+39.2%`) | `27.77 → 24.11 GiB` (WS13) |
-| **`d24` `SSSL` (`1.384B`, `524k` default speedrun)** | `29.69%` MFU (`1,148.1 ms`, WS7) | **`39.20%` MFU (`869.6 ms`, WS13c)** | `456.7k → 602.9k tok/s` (`+32.0%`) | Fits with `FUSED=1` |
-| **`d24` `SSSL` (`1.384B`, `65k → 262k`, `v6e-8`)** | `16.95%` MFU (`251.4 ms`, `ga=1`) | **`37.62%` MFU (`453.1 ms`, WS13c)** | `260.7k → 578.6k tok/s` (`+121.9%`) | Fits with `FUSED=1` |
-| **`d12` `SSSL` (`286.3M`, `32k → 262k`)** | `12.31%` (`v6e-4`) / `15.26%` (`v6e-8`) | **`25.41%` MFU (`106.7 ms`, WS13c)** | `1.48M → 2.46M tok/s` (`+66.0%` on `v6e-8`) | `29.78 → 8.60 GiB` (WS8) |
+| **`d24` `L` (`1.384B`, `524k` tok/step, `v6e-8`)** | `32.83%` MFU (`1,149.3 ms`, WS7) | **`44.50%` MFU (`847.9 ms`, WS13d)** | `456.2k → 618.3k tok/s` (`+35.5%`) | Fits with `FUSED=1` |
+| **`d24` `L` (`1.384B`, `262k` tok/step, `v6e-8`)** | `29.31%` MFU (`643.6 ms`, WS1)\* | **`42.16%` MFU (`447.4 ms`, WS13d)** | `407.3k → 585.9k tok/s` (`+43.9%`) | `27.77 → 24.11 GiB` (WS13) |
+| **`d24` `SSSL` (`1.384B`, `524k` default speedrun)** | `29.69%` MFU (`1,148.1 ms`, WS7) | **`41.19%` MFU (`827.6 ms`, WS13d)** | `456.7k → 633.5k tok/s` (`+38.7%`) | Fits with `FUSED=1` |
+| **`d24` `SSSL` (`1.384B`, `65k → 262k`, `v6e-8`)** | `16.95%` MFU (`251.4 ms`, `ga=1`) | **`38.89%` MFU (`438.3 ms`, WS13d)** | `260.7k → 598.1k tok/s` (`+129.4%`) | Fits with `FUSED=1` |
+| **`d12` `SSSL` (`286.3M`, `32k → 262k`)** | `12.31%` (`v6e-4`) / `15.26%` (`v6e-8`) | **`28.35%` MFU (`95.7 ms`, WS13d)** | `1.48M → 2.74M tok/s` (`+85.1%` on `v6e-8`) | `29.78 → 8.60 GiB` (WS8) |
 | **`d32` `L` (`2.819B`, `524k`, `FUSED=0`, `v6e-8`)** | `30.17%` MFU (`2,762.7 ms`, WS7) | **`35.16%` MFU (`2,370.9 ms`)** | `189.8k → 221.1k tok/s` (`+16.5%`) | Fits with `FUSED=0` (`auto` → `bhtd`) |
 | **`d12` Decode (`B=1` / `B=64`, `v6e-1`)** | `30 tok/s` eager (`B=1`) / `1,895 tok/s` (`B=64`) | **`617 tok/s`** (`B=1`) / **`12,404 tok/s`** (`B=64`) | **`20.8×`** vs. eager / **`6.55×`** vs. pre-fix | `7.58 → 3.89 GiB` (Paged-RPA, `B=32`) |
 
@@ -468,6 +468,20 @@ Before authoring a custom attention kernel, we tested three intuitive low-effort
   - **`d12 262k SSSL`**: `125.13 → 106.73 ms` (**`-18.40 ms`**, **`+3.74 pp`**, **`+17.24%` tok/s**, **`25.41%` MFU**, **`2.46M tok/s`**).
   - Step-0 loss was identical across all 3 workloads (final-step diffs `+0.000610` to `+0.001697`), with `0/8` unbounded dynamic hits and `0` CPU splits across all 6 runs.
 
+#### Probe #4 & WS13d: Dual-SparseCore `all_gather` + Fused 3D-Native RoPE & QK-RMSNorm (`41.19%` SSSL / `44.50%` L!)
+- **Model anchor**: [runs/speedrun_tpu_v6e.sh](../runs/speedrun_tpu_v6e.sh#L58), new [nanochat/tpu_rope_norm.py](../nanochat/tpu_rope_norm.py), [flash_attention.py](../nanochat/flash_attention.py), and `CausalSelfAttention.forward` in [gpt.py](../nanochat/gpt.py#L94-L115).
+- **Objective**: (1) Re-check `NANOCHAT_TPU_MUON_BUCKET_SIZE=8` and Dual-SparseCore `all_gather` post-WS13c, and (2) eliminate the remaining `17.17 ms` of 4D post-RoPE `dq`/`dk` copies and half-lane `(..., 64)` RoPE splits by keeping Q/K/V, VE, RoPE, QK-RMSNorm, and attention **100% in 3D `(B, T, H*128)`**.
+- **What we changed**:
+  - **Probe #4**: Confirmed `MUON_BUCKET_SIZE=8` still regresses (`+5.45 ms` / `-0.45 pp` on `SSSL`, `+5.84 ms` / `-0.51 pp` on `L`; kept `0`), while `--xla_tpu_use_single_sparse_core_for_all_gather_offload=false` gave a clean **`-1.81 ms` (`+0.15 pp` at `262k`)** with bit-identical `loss19` and was enabled in `runs/speedrun_tpu_v6e.sh`.
+  - **WS13d (`tpu_rope_norm.py` + `NANOCHAT_TPU_3D_ATTN=1`)**: Authored a fused 3D Pallas kernel operating on contiguous `(1, BT, H*128)` tiles using in-register `pltpu.roll(..., 64, axis=1)` (100% 128-lane VPU utilization, zero 4D `(B, T, 12, 128)` sublane padding), exploiting RoPE orthogonality (`||RoPE(x)|| == ||x||`) so backward reuses attention's saved `y` + tiny `rstd` instead of saving pre-RoPE `q`/`k`, and routed directly into 3D `tpu_causal_attn_btd_3d`.
+- **End-to-end 8-chip results (Dec 17, `44 passed, 10 skipped` in [test_attention_fallback.py](../tests/test_attention_fallback.py))**:
+  - **`d24 524k SSSL` (default speedrun)**: `869.56 →` **`827.63 ms`** (**`-41.93 ms`**, **`+1.99 pp`**, **`41.19%` MFU**, **`633.5k tok/s`**—crossing 41% MFU!).
+  - **`d24 524k L`**: `887.55 →` **`847.94 ms`** (**`-39.61 ms`**, **`+1.99 pp`**, **`44.50%` MFU**, **`618.3k tok/s`**).
+  - **`d24 262k SSSL` (same-session 4D vs 3D A/B)**: `451.35 →` **`438.29 ms`** (**`-13.06 ms`**, **`+1.13 pp`**, **`38.89%` MFU**, **`598.1k tok/s`**).
+  - **`d24 262k L` (same-session 4D vs 3D A/B)**: `460.62 →` **`447.42 ms`** (**`-13.20 ms`**, **`+1.21 pp`**, **`42.16%` MFU**, **`585.9k tok/s`**).
+  - **`d12 262k SSSL`**: `106.73 →` **`95.67 ms`** (**`-11.06 ms`**, **`+2.94 pp`**, **`28.35%` MFU**, **`2.74M tok/s`**).
+  - Step-0 compile time also fell **`-12.6 to -15.0 s`** (`109.0 → 96.4 s` on `SSSL`, `111.0 → 96.0 s` on `L`), with identical step-0 loss and `< 0.0005` step-19 diff.
+
 ---
 
 ## Part 5 — Where the Time Goes Now & What's Next
@@ -488,10 +502,10 @@ On a post-WS13b `d24 bs=4 ga=4 L` step (`460.45 ms` 8-rank mean), **half** of wa
 
 *(See Section 5.12 of [torchtpu_v6e_porting_report.md](./torchtpu_v6e_porting_report.md#512-identified-optimization-opportunities--follow-up-catalog-post-ws13) for the complete catalog, including decode levers and low-priority kernel notes.)*
 
-1. **3D-native RoPE + QK-RMSNorm & remaining `loop fusion` (`62.23 ms` + `17.17 ms` post-RoPE `dq`/`dk` copies)**: Fuse QK-RMSNorm + RoPE in 3D `(B, T, H*D)` or fuse adjacent residual/norm stages to cut HBM round-trips (`-15 to -25 ms` on `d24 262k`, `+1.4–2.3 pp`).
-2. **Embedding backward & post-WS13b collectives (`22.54 + 5.43 ms` scatter + `24.53 ms` collectives)**: Evaluate `torch.tpu.ops.sparse_gather_backward` (present in `torch_tpu 0.3.0`, untested) or `ga=4` scatter consolidation, and re-test `NANOCHAT_TPU_MUON_BUCKET_SIZE > 0` + Dual-SparseCore placement.
-3. **WS14 — Fused Pallas `chunked_ce` (`24.36 ms` rk0)**: `chunked_ce.py` spans `19.47 ms` of matmuls (`14.37 ms` 100%-MXU floor on `d24 262k`) + `3.93 ms` softmax/reduce + `0.83 ms` `to_copy` with `2.52 MiB` VREG spilling; roofline-checked headroom is **`-6–10 ms`** (`262k`, `→ ~41.4%–41.7%` MFU) / **`-12–20 ms`** (`524k`, `→ ~43.1%–43.5%` MFU) and larger share on `d12`.
-4. **WS15 (`d32`-only) — Re-test `FUSED_FINAL_OPT=1` + Bundle 2 *without* remat**: Pre-WS13 `d32` missed by only `0.56 GiB` (`31.80 > 31.24 GiB`), and WS13 saved `1.18 GiB` on `d24`—`d32` may now fit without activation checkpointing (projected `35.16% → ~36.7%–37.2%` MFU).
+1. **Embedding backward (`22.54 ms` `scatter_custom_fusion` + `7.51 ms` identity copies)**: Evaluate `torch.tpu.ops.sparse_gather_backward` (present in `torch_tpu 0.3.0`, untested) or consolidating scatters across `ga` micro-steps (`-20–36 ms` est. on `d24 524k`, `+0.9–1.7 pp`).
+2. **WS14 — Fused Pallas `chunked_ce` (`24.36 ms` rk0)**: `chunked_ce.py` spans `19.47 ms` of matmuls (`14.37 ms` 100%-MXU floor on `d24 262k`) + `3.93 ms` softmax/reduce + `0.83 ms` `to_copy` with `2.52 MiB` VREG spilling; roofline-checked headroom is **`-6–10 ms`** (`262k`) / **`-12–20 ms`** (`524k`, `→ ~45.1%–45.6%` L / `~41.8%–42.2%` SSSL) and larger share on `d12`.
+3. **WS15 (`d32`-only) — Re-test `FUSED_FINAL_OPT=1` + Bundle 2 *without* remat**: Pre-WS13 `d32` missed by only `0.56 GiB` (`31.80 > 31.24 GiB`), and WS13 saved `1.18 GiB` on `d24`—`d32` may now fit without activation checkpointing (projected `35.16% → ~36.7%–37.2%` MFU).
+4. **Host gaps / `as_strided` / CPU pinning (`~15 ms` gaps + `7 ms` `barrier-cores`)**: Remove the 4 tiny `tt_jit_execute_as_strided` dispatches and pin per-rank CPU cores to trim rank-skew jitter (`-5–10 ms` est.).
 5. **Decode & Phase 4 (Ironwood)**: In decode, three Phase 3 levers remain (fusing a multi-step on-device decode loop to cut `1.38–1.39 ms/step` host sync, `512`-token ring buffers / active-page windows for `S` layers, and pre-casting remaining FP32 eval weights to BF16). In Phase 4 on **TPU7x (Ironwood)**, port `nanochat/fp8.py` by replacing `amax.double()` (line 97) with `float32`, bypassing `_to_col_major()` / `go_fp8.t().contiguous()`, and verifying `torch._scaled_mm` lowering[^11][^12].
 
 ---

@@ -24,8 +24,11 @@ from nanochat.optim import MuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
 from nanochat.flash_attention import (
+    can_use_tpu_3d_attn,
     flash_attn,
+    tpu_causal_attn_btd_3d,
     tpu_paged_kvcache_step,
+    tpu_rope_rmsnorm_scale,
     tpu_static_kvcache_step,
     warmup_tpu_causal_attn_ops,
 )
@@ -94,6 +97,27 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
         B, T, C = x.size()
 
+        # WS13d: End-to-end 3D (B, T, H*D) TPU fast path (eliminates all 4D (B, T, H, D)
+        # sublane-padding retiles and fuses RoPE + QK-RMSNorm + 1.2 scale in VMEM).
+        if kv_cache is None and can_use_tpu_3d_attn(x, self.n_head, self.n_kv_head, self.head_dim, window_size):
+            q = self.c_q(x)
+            k = self.c_k(x)
+            v = self.c_v(x)
+            if ve is not None:
+                gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head)
+                gate_3d = gate.unsqueeze(-1).expand(B, T, self.n_kv_head, self.head_dim).reshape(B, T, C)
+                v = v + gate_3d * ve
+            if len(cos_sin) == 4:
+                cos_3d, sin_3d = cos_sin[2], cos_sin[3]
+            else:
+                cos, sin = cos_sin
+                cos_3d = torch.cat([cos[:, :, 0, :], cos[:, :, 0, :]], dim=-1)
+                sin_3d = torch.cat([sin[:, :, 0, :], -sin[:, :, 0, :]], dim=-1)
+            q = tpu_rope_rmsnorm_scale(q, cos_3d, sin_3d, n_heads=self.n_head, scale=1.2)
+            k = tpu_rope_rmsnorm_scale(k, cos_3d, sin_3d, n_heads=self.n_kv_head, scale=1.2)
+            y = tpu_causal_attn_btd_3d(q, k, v, n_heads=self.n_head, window_size=window_size)
+            return self.c_proj(y)
+
         # Project the input to get queries, keys, and values
         # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
         q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
@@ -107,7 +131,7 @@ class CausalSelfAttention(nn.Module):
             v = v + gate.unsqueeze(-1) * ve
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
-        cos, sin = cos_sin
+        cos, sin = cos_sin[0], cos_sin[1]
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k) # QK norm
         q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
@@ -242,6 +266,10 @@ class GPT(nn.Module):
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
         self.register_buffer("sin", sin, persistent=False)
+        cos_3d = torch.cat([cos[:, :, 0, :], cos[:, :, 0, :]], dim=-1)
+        sin_3d = torch.cat([sin[:, :, 0, :], -sin[:, :, 0, :]], dim=-1)
+        self.register_buffer("cos_3d", cos_3d, persistent=False)
+        self.register_buffer("sin_3d", sin_3d, persistent=False)
 
     @torch.no_grad()
     def init_weights(self):
@@ -301,6 +329,8 @@ class GPT(nn.Module):
         head_dim = self.config.n_embd // self.config.n_head
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.cos, self.sin = cos, sin
+        self.cos_3d = torch.cat([cos[:, :, 0, :], cos[:, :, 0, :]], dim=-1)
+        self.sin_3d = torch.cat([sin[:, :, 0, :], -sin[:, :, 0, :]], dim=-1)
 
         # Cast embeddings to COMPUTE_DTYPE: optimizer can tolerate reduced-precision
         # embeddings and it saves memory. Exception: fp16 requires fp32 embeddings
@@ -512,7 +542,7 @@ class GPT(nn.Module):
         assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
         # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
         if kv_cache is None:
-            cos_sin = self.cos[:, :T], self.sin[:, :T]
+            cos_sin = self.cos[:, :T], self.sin[:, :T], self.cos_3d[:, :T], self.sin_3d[:, :T]
         elif idx.device.type == "tpu" and T == 1:
             pos_idx = kv_cache.cache_seqlens[:1].to(torch.long)
             cos_sin = self.cos.index_select(1, pos_idx), self.sin.index_select(1, pos_idx)

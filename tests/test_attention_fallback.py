@@ -788,6 +788,80 @@ class TestTPUCausalPallas:
         assert not fa_module._can_use_tpu_causal_attn(torch.empty(1, 64, 6, 128, dtype=self.DTYPE, device="tpu"), torch.empty(1, 64, 6, 128, dtype=self.DTYPE, device="tpu"), torch.empty(1, 64, 6, 128, dtype=self.DTYPE, device="tpu"), True, (-1, 0))
         assert not fa_module._can_use_tpu_causal_attn(q.float(), q.float(), q.float(), True, (-1, 0))
 
+    @pytest.mark.parametrize("B,T,H", [(2, 128, 6), (2, 256, 12), (1, 512, 12)])
+    def test_tpu_rope_rmsnorm_fwd_bwd_parity(self, B, T, H):
+        """Fused 3D Pallas RoPE + QK-RMSNorm + 1.2 scale matches 4D reference in fwd & bwd."""
+        from nanochat.gpt import apply_rotary_emb, norm
+
+        warmup_tpu_causal_attn_ops()
+        torch.manual_seed(42 + B + T + H)
+        D = 128
+        x = torch.randn(B, T, H * D, device=self.DEVICE, dtype=self.DTYPE)
+        dy = torch.randn(B, T, H * D, device=self.DEVICE, dtype=self.DTYPE)
+        # Precompute standard RoPE cos/sin
+        channel_range = torch.arange(0, D, 2, dtype=torch.float32, device=self.DEVICE)
+        inv_freq = 1.0 / (100000.0 ** (channel_range / D))
+        t = torch.arange(T, dtype=torch.float32, device=self.DEVICE)
+        freqs = torch.outer(t, inv_freq)
+        cos = freqs.cos().to(self.DTYPE)[None, :, None, :]
+        sin = freqs.sin().to(self.DTYPE)[None, :, None, :]
+        cos_3d = torch.cat([cos[:, :, 0, :], cos[:, :, 0, :]], dim=-1)
+        sin_3d = torch.cat([sin[:, :, 0, :], -sin[:, :, 0, :]], dim=-1)
+
+        # Reference 4D path
+        x_ref = x.detach().clone().requires_grad_(True)
+        y_ref = (norm(apply_rotary_emb(x_ref.view(B, T, H, D), cos, sin)) * 1.2).reshape(B, T, H * D)
+        y_ref.backward(dy)
+
+        # Fused 3D Pallas path
+        x_3d = x.detach().clone().requires_grad_(True)
+        y_3d = fa_module.tpu_rope_rmsnorm_scale(x_3d, cos_3d, sin_3d, n_heads=H, scale=1.2)
+        y_3d.backward(dy)
+
+        assert_close(y_3d.float(), y_ref.float(), f"rope_norm_fwd_{B}_{T}_{H}", atol=2.5e-2, rtol=2e-2)
+        assert_close(x_3d.grad.float(), x_ref.grad.float(), f"rope_norm_bwd_{B}_{T}_{H}", atol=3e-2, rtol=2e-2)
+
+    @pytest.mark.parametrize("window", [(-1, 0), (512, 0)])
+    def test_tpu_3d_causal_self_attention_parity(self, window, monkeypatch):
+        """End-to-end 3D CausalSelfAttention matches 4D path for both L and S@512 layers."""
+        from nanochat.gpt import GPT, GPTConfig
+
+        warmup_tpu_causal_attn_ops()
+        torch.manual_seed(123)
+        B, T, H, D = 2, 1024, 12, 128
+        cfg = GPTConfig(sequence_len=T, vocab_size=256, n_layer=2, n_head=H, n_kv_head=H, n_embd=H * D, window_pattern="SL")
+        model = GPT(cfg).to(device=self.DEVICE)
+        model.init_weights()
+        attn = model.transformer.h[1].attn
+        x = torch.randn(B, T, H * D, device=self.DEVICE, dtype=self.DTYPE)
+        ve = torch.randn(B, T, H * D, device=self.DEVICE, dtype=self.DTYPE)
+        dy = (torch.randn(B, T, H * D, device=self.DEVICE, dtype=torch.float32) * ((B * T) ** -0.5)).to(self.DTYPE)
+        cos_sin = (model.cos[:, :T], model.sin[:, :T], model.cos_3d[:, :T], model.sin_3d[:, :T])
+
+        # 4D reference path
+        monkeypatch.setenv("NANOCHAT_TPU_3D_ATTN", "0")
+        x_ref = x.detach().clone().requires_grad_(True)
+        ve_ref = ve.detach().clone().requires_grad_(True)
+        model.zero_grad(set_to_none=True)
+        y_ref = attn(x_ref, ve_ref, cos_sin, window, None)
+        y_ref.backward(dy)
+        grads_ref = {n: p.grad.detach().clone() for n, p in attn.named_parameters() if p.grad is not None}
+
+        # 3D fused path
+        monkeypatch.setenv("NANOCHAT_TPU_3D_ATTN", "1")
+        x_3d = x.detach().clone().requires_grad_(True)
+        ve_3d = ve.detach().clone().requires_grad_(True)
+        model.zero_grad(set_to_none=True)
+        y_3d = attn(x_3d, ve_3d, cos_sin, window, None)
+        y_3d.backward(dy)
+
+        assert_close(y_3d.float(), y_ref.float(), f"attn3d_out_w{window[0]}", atol=3e-2, rtol=2e-2)
+        assert_close(x_3d.grad.float(), x_ref.grad.float(), f"attn3d_dx_w{window[0]}", atol=3e-2, rtol=2e-2)
+        assert_close(ve_3d.grad.float(), ve_ref.grad.float(), f"attn3d_dve_w{window[0]}", atol=3e-2, rtol=2e-2)
+        for n, p in attn.named_parameters():
+            if n in grads_ref:
+                assert_close(p.grad.float(), grads_ref[n].float(), f"attn3d_dp_{n}_w{window[0]}", atol=4e-2, rtol=3e-2)
+
 
 # =============================================================================
 # Override mechanism tests

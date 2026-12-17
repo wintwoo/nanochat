@@ -362,6 +362,8 @@ def _get_tpu_kv_update_op():
 _TPU_CAUSAL_ATTN_VALID_LAYOUTS = ("auto", "btd", "hybrid", "bhtd")
 _TPU_CAUSAL_ATTN_CONCRETE_LAYOUTS = ("btd", "hybrid", "bhtd")
 _TPU_CAUSAL_ATTN_OPS: dict[str, tuple] = {}
+_TPU_CAUSAL_ATTN_3D_OPS: tuple | None = None
+_TPU_ROPE_NORM_OPS: tuple | None = None
 
 
 def _get_tpu_causal_attn_layout(n_heads: int | None = None) -> str:
@@ -399,8 +401,13 @@ def warmup_tpu_causal_attn_ops(layout: str | None = None):
     if resolved == "auto":
         _get_tpu_causal_attn_ops("btd")
         _get_tpu_causal_attn_ops("bhtd")
+        _get_tpu_causal_attn_3d_ops()
+        _get_tpu_rope_norm_ops()
     else:
         _get_tpu_causal_attn_ops(resolved)
+        if resolved == "btd":
+            _get_tpu_causal_attn_3d_ops()
+            _get_tpu_rope_norm_ops()
 
 
 def _get_tpu_causal_attn_ops(layout: str | None = None):
@@ -556,6 +563,179 @@ def _use_tpu_causal_attn_window() -> bool:
     """Whether banded sliding-window S layers route to the custom TPU Pallas strip kernel."""
     val = _optional_bool_env("NANOCHAT_TPU_CAUSAL_ATTN_WINDOW", default=True)
     return True if val is None else val
+
+
+def _use_tpu_3d_attn() -> bool:
+    """Whether TPU btd attention keeps Q/K/V, RoPE, and QK-RMSNorm natively 3D (B, T, H*D)."""
+    val = _optional_bool_env("NANOCHAT_TPU_3D_ATTN", default=True)
+    return True if val is None else val
+
+
+def _get_tpu_causal_attn_3d_ops():
+    global _TPU_CAUSAL_ATTN_3D_OPS
+    if _TPU_CAUSAL_ATTN_3D_OPS is not None:
+        return _TPU_CAUSAL_ATTN_3D_OPS
+
+    import jax
+    from nanochat.tpu_causal_attn import attn_bwd_btd, attn_fwd_btd
+
+    @torch.tpu.pallas.jax_op("nanochat::causal_attn_fwd_btd3d")
+    def _fwd_3d_op(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        *,
+        n_heads: int,
+        window_size: int = -1,
+    ) -> tuple[jax.Array, jax.Array]:
+        return attn_fwd_btd(
+            q,
+            k,
+            v,
+            n_heads=n_heads,
+            window_size=None if window_size < 0 else window_size,
+        )
+
+    @torch.tpu.pallas.jax_op("nanochat::causal_attn_bwd_btd3d")
+    def _bwd_3d_op(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        out: jax.Array,
+        lse: jax.Array,
+        do: jax.Array,
+        *,
+        n_heads: int,
+        window_size: int = -1,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return attn_bwd_btd(
+            q,
+            k,
+            v,
+            out,
+            lse,
+            do,
+            n_heads=n_heads,
+            window_size=None if window_size < 0 else window_size,
+        )
+
+    _TPU_CAUSAL_ATTN_3D_OPS = (_fwd_3d_op, _bwd_3d_op)
+    return _TPU_CAUSAL_ATTN_3D_OPS
+
+
+def _get_tpu_rope_norm_ops():
+    global _TPU_ROPE_NORM_OPS
+    if _TPU_ROPE_NORM_OPS is not None:
+        return _TPU_ROPE_NORM_OPS
+
+    import jax
+    from nanochat.tpu_rope_norm import rope_rmsnorm_bwd, rope_rmsnorm_fwd
+
+    @torch.tpu.pallas.jax_op("nanochat::rope_rmsnorm_fwd")
+    def _rope_fwd_op(
+        x: jax.Array,
+        cos_full: jax.Array,
+        sin_signed: jax.Array,
+        *,
+        n_heads: int,
+        scale: float = 1.2,
+    ) -> tuple[jax.Array, jax.Array]:
+        return rope_rmsnorm_fwd(x, cos_full, sin_signed, n_heads=n_heads, scale=scale)
+
+    @torch.tpu.pallas.jax_op("nanochat::rope_rmsnorm_bwd")
+    def _rope_bwd_op(
+        dy: jax.Array,
+        y: jax.Array,
+        rstd: jax.Array,
+        cos_full: jax.Array,
+        sin_signed: jax.Array,
+        *,
+        n_heads: int,
+        scale: float = 1.2,
+    ) -> jax.Array:
+        return rope_rmsnorm_bwd(dy, y, rstd, cos_full, sin_signed, n_heads=n_heads, scale=scale)
+
+    _TPU_ROPE_NORM_OPS = (_rope_fwd_op, _rope_bwd_op)
+    return _TPU_ROPE_NORM_OPS
+
+
+class _TpuCausalAttn3DFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, n_heads: int, window_size: int = -1):
+        fwd_op, _ = _get_tpu_causal_attn_3d_ops()
+        qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+        eff_window = -1 if (window_size < 0 or window_size >= qc.size(1)) else int(window_size)
+        out, lse = fwd_op(qc, kc, vc, n_heads=int(n_heads), window_size=eff_window)
+        ctx.save_for_backward(qc, kc, vc, out, lse)
+        ctx.n_heads = int(n_heads)
+        ctx.window_size = eff_window
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        q, k, v, out, lse = ctx.saved_tensors
+        _, bwd_op = _get_tpu_causal_attn_3d_ops()
+        dq, dk, dv = bwd_op(
+            q, k, v, out, lse, grad_out.contiguous(),
+            n_heads=ctx.n_heads,
+            window_size=ctx.window_size,
+        )
+        return dq, dk, dv, None, None
+
+
+class _TpuRopeRmsNormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, cos_3d, sin_3d, n_heads: int, scale: float = 1.2):
+        fwd_op, _ = _get_tpu_rope_norm_ops()
+        xc = x.contiguous()
+        c = cos_3d.contiguous()
+        s = sin_3d.contiguous()
+        y, rstd = fwd_op(xc, c, s, n_heads=int(n_heads), scale=float(scale))
+        # Save `y` (shared with attention saved tensors) + tiny `rstd` instead of `x`.
+        ctx.save_for_backward(y, rstd, c, s)
+        ctx.n_heads = int(n_heads)
+        ctx.scale = float(scale)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_y):
+        y, rstd, c, s = ctx.saved_tensors
+        _, bwd_op = _get_tpu_rope_norm_ops()
+        dx = bwd_op(
+            grad_y.contiguous(), y, rstd, c, s,
+            n_heads=ctx.n_heads,
+            scale=ctx.scale,
+        )
+        return dx, None, None, None, None
+
+
+def can_use_tpu_3d_attn(x, n_head: int, n_kv_head: int, head_dim: int, window_size) -> bool:
+    """Check whether CausalSelfAttention can run end-to-end 3D (B, T, H*D) on TPU."""
+    if not _use_tpu_3d_attn() or not USE_TPU_CAUSAL_ATTN or not HAS_TPU_CAUSAL_ATTN:
+        return False
+    if x.device.type != "tpu" or x.dtype != torch.bfloat16 or x.ndim != 3:
+        return False
+    if n_head != n_kv_head or head_dim != 128:
+        return False
+    T = x.size(1)
+    if T < 128 or T > 2048 or (T % 128) != 0:
+        return False
+    if _get_tpu_causal_attn_layout(n_heads=n_head) != "btd":
+        return False
+    window = window_size[0]
+    if window < 0 or window >= T:
+        return True
+    return _use_tpu_causal_attn_window() and window > 0 and (window % 128) == 0
+
+
+def tpu_rope_rmsnorm_scale(x, cos_3d, sin_3d, n_heads: int, scale: float = 1.2):
+    """Fused 3D (B, T, H*128) RoPE + QK-RMSNorm + scalar scale on Cloud TPU."""
+    return _TpuRopeRmsNormFn.apply(x, cos_3d, sin_3d, int(n_heads), float(scale))
+
+
+def tpu_causal_attn_btd_3d(q, k, v, n_heads: int, window_size=(-1, -1)):
+    """Native 3D (B, T, H*128) Pallas causal/sliding-window attention on Cloud TPU."""
+    return _TpuCausalAttn3DFn.apply(q, k, v, int(n_heads), int(window_size[0]))
 
 
 class _TpuCausalAttnFn(torch.autograd.Function):
