@@ -494,6 +494,13 @@ Before authoring a custom attention kernel, we tested three intuitive low-effort
   - **`d24 262k SSSL`**: `438.92 →` **`425.47 ms`** (**`-13.45 ms`**, **`+1.23 pp`**, **`40.06%` MFU**, **`616.1k tok/s`**—even `262k SSSL` crossed 40% MFU!).
   - **`d24 262k L`**: `448.54 →` **`434.48 ms`** (**`-14.06 ms`**, **`+1.36 pp`**, **`43.42%` MFU**, **`603.3k tok/s`**).
 
+#### WS13f: NUMA-Aligned Per-Rank CPU Pinning (Host-Gap Ablation)
+- **Model anchor**: `compute_init()` in [common.py](../nanochat/common.py#L315-L343) (`NANOCHAT_TPU_PIN_CPU=1`).
+- **What we tested**: On `wwoo-v6e-8` (`180` EPYC cores, 2×90 sockets), we ablated NUMA-aligned per-rank CPU pinning (`22` disjoint cores/rank, ranks `0–3` on Socket 0 and `4–7` on Socket 1) vs. a standalone zero-GIL subprocess pipe dataloader.
+- **Result (Dec 17)**:
+  - **NUMA CPU pinning alone (`pin=1`)** delivered **`-2.47 to -3.27 ms`** on `d24 524k SSSL` (**`788.76 ms`**, **`43.22%` MFU**, **`664.7k tok/s`**, `0.47 ms` step-to-step spread, bit-identical loss `7.809208`), **`-4.07 ms`** on `d24 524k L` (**`811.58 ms`**, **`46.49%` MFU**, **`646.0k tok/s`**), and `-0.42 ms` on `d12 262k SSSL`.
+  - **Subprocess pipe dataloader (`mp=1`)** added `+1.5–2.0 ms` over `pin` alone (the TPU execution queue at `ga=8` already hides sync `next(train_loader)`) and was reverted, keeping only the zero-risk 28-line CPU pinning in `common.py`.
+
 ---
 
 ## Part 5 — Where the Time Goes Now & What's Next

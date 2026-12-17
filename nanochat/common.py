@@ -312,6 +312,34 @@ def compute_init(device_type="cuda"): # cuda|tpu|cpu|mps
         dist.init_process_group(backend="nccl", device_id=device)
         dist.barrier()
     elif device_type == "tpu":
+        # Pin each TPU worker process (and its PJRT/dataloader threads/children) to a disjoint
+        # slice of physical CPU cores to prevent cross-rank scheduler contention and barrier skew.
+        if (
+            is_ddp_requested
+            and hasattr(os, "sched_setaffinity")
+            and os.environ.get("NANOCHAT_TPU_PIN_CPU", "1").strip().lower() not in ("0", "false", "no", "off")
+        ):
+            local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", ddp_world_size))
+            avail_cpus = sorted(os.sched_getaffinity(0))
+            if local_world_size > 1 and len(avail_cpus) >= local_world_size * 4:
+                cores_per_rank = len(avail_cpus) // local_world_size
+                # On 2-socket hosts (e.g. 180-core v6e-8 = 2x90 cores, 8 ranks -> 4 ranks/socket),
+                # align the second half of ranks to socket 1 so no rank straddles NUMA nodes.
+                if local_world_size % 2 == 0 and len(avail_cpus) % 2 == 0:
+                    half_ranks = local_world_size // 2
+                    half_cpus = len(avail_cpus) // 2
+                    per_rank_half = half_cpus // half_ranks
+                    sock = ddp_local_rank // half_ranks
+                    in_sock = ddp_local_rank % half_ranks
+                    start = sock * half_cpus + in_sock * per_rank_half
+                    end = start + per_rank_half
+                else:
+                    start = ddp_local_rank * cores_per_rank
+                    end = start + cores_per_rank
+                try:
+                    os.sched_setaffinity(0, set(avail_cpus[start:end]))
+                except OSError:
+                    pass
         # TorchTPU uses one process per TPU core; each worker binds to torch.device("tpu")
         # and communicates over ICI/DCN via the tpu_dist c10d backend.
         if is_ddp_requested:
