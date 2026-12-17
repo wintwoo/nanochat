@@ -8,17 +8,17 @@
 
 ## Executive Summary
 
-Between **November 20 and December 17, 2026**, we ported `nanochat`—a minimal, single-node PyTorch LLM training and inference harness originally built for 8×H100 GPUs—onto **Cloud TPU v6e (Trillium)** and tuned it across **Phases 1–3.8 (Workstreams 1–13e, plus negative probes WS12b–WS12d & Probe #4)**.
+Between **November 20 and December 17, 2026**, we ported `nanochat`—a minimal, single-node PyTorch LLM training and inference harness originally built for 8×H100 GPUs—onto **Cloud TPU v6e (Trillium)** and tuned it across **Phases 1–3.8 (Workstreams 1–14, plus negative probes WS12b–WS12d & Probe #4)**.
 
-On our primary `1.38B`-parameter benchmark model (`d24`), measured **BF16 Model FLOPs Utilization (MFU)** climbed from **16.95%** (first unoptimized 8-chip run) to **43.42%** at `262k` and **46.27%** at `524k` (`643.0k tok/s`) on full-context `L` layers—while our default **`SSSL` speedrun** (`524k`) reached **`43.08%` MFU (`662.5k tok/s`**, faster in wall time than `d24 L`, with even `262k SSSL` crossing `40.06%`!) and `d12 SSSL` jumped to **`28.35%` MFU (`2.74M tok/s`)**.
+On our primary `1.38B`-parameter benchmark model (`d24`), measured **BF16 Model FLOPs Utilization (MFU)** climbed from **16.95%** (first unoptimized 8-chip run) to **43.42%** at `262k` and **47.42%** at `524k` (`659.0k tok/s`) on full-context `L` layers—while our default **`SSSL` speedrun** (`524k`) reached **`43.97%` MFU (`676.3k tok/s`**, faster in wall time than `d24 L`, with `262k SSSL` at `40.89%`!) and `d12 SSSL` crossed **30% MFU** at **`30.11%` (`2.91M tok/s`)**.
 
-| Workload | Starting Point | Final (WS13e) | Throughput Change | Peak HBM / `31.24 GiB` |
+| Workload | Starting Point | Final (WS14) | Throughput Change | Peak HBM / `31.24 GiB` |
 | :--- | :--- | :--- | :--- | :--- |
-| **`d24` `L` (`1.384B`, `524k` tok/step, `v6e-8`)** | `32.83%` MFU (`1,149.3 ms`, WS7) | **`46.27%` MFU (`815.4 ms`, WS13e)** | `456.2k → 643.0k tok/s` (`+40.9%`) | Fits with `FUSED=1` |
+| **`d24` `L` (`1.384B`, `524k` tok/step, `v6e-8`)** | `32.83%` MFU (`1,149.3 ms`, WS7) | **`47.42%` MFU (`795.6 ms`, WS14)** | `456.2k → 659.0k tok/s` (`+44.5%`) | Fits with `FUSED=1` |
 | **`d24` `L` (`1.384B`, `262k` tok/step, `v6e-8`)** | `29.31%` MFU (`643.6 ms`, WS1)\* | **`43.42%` MFU (`434.5 ms`, WS13e)** | `407.3k → 603.3k tok/s` (`+48.1%`) | `27.77 → 24.11 GiB` (WS13) |
-| **`d24` `SSSL` (`1.384B`, `524k` default speedrun)** | `29.69%` MFU (`1,148.1 ms`, WS7) | **`43.08%` MFU (`791.4 ms`, WS13e)** | `456.7k → 662.5k tok/s` (`+45.1%`) | Fits with `FUSED=1` |
-| **`d24` `SSSL` (`1.384B`, `65k → 262k`, `v6e-8`)** | `16.95%` MFU (`251.4 ms`, `ga=1`) | **`40.06%` MFU (`425.5 ms`, WS13e)** | `260.7k → 616.1k tok/s` (`+136.3%`) | Fits with `FUSED=1` |
-| **`d12` `SSSL` (`286.3M`, `32k → 262k`)** | `12.31%` (`v6e-4`) / `15.26%` (`v6e-8`) | **`28.35%` MFU (`95.7 ms`, WS13d)** | `1.48M → 2.74M tok/s` (`+85.1%` on `v6e-8`) | `29.78 → 8.60 GiB` (WS8) |
+| **`d24` `SSSL` (`1.384B`, `524k` default speedrun)** | `29.69%` MFU (`1,148.1 ms`, WS7) | **`43.97%` MFU (`775.2 ms`, WS14)** | `456.7k → 676.3k tok/s` (`+48.1%`) | Fits with `FUSED=1` |
+| **`d24` `SSSL` (`1.384B`, `65k → 262k`, `v6e-8`)** | `16.95%` MFU (`251.4 ms`, `ga=1`) | **`40.89%` MFU (`416.8 ms`, WS14)** | `260.7k → 628.9k tok/s` (`+141.3%`) | Fits with `FUSED=1` |
+| **`d12` `SSSL` (`286.3M`, `32k → 262k`)** | `12.31%` (`v6e-4`) / `15.26%` (`v6e-8`) | **`30.11%` MFU (`90.1 ms`, WS14)** | `1.48M → 2.91M tok/s` (`+96.6%` on `v6e-8`) | `29.78 → 8.60 GiB` (WS8) |
 | **`d32` `L` (`2.819B`, `524k`, `FUSED=0`, `v6e-8`)** | `30.17%` MFU (`2,762.7 ms`, WS7) | **`35.16%` MFU (`2,370.9 ms`)** | `189.8k → 221.1k tok/s` (`+16.5%`) | Fits with `FUSED=0` (`auto` → `bhtd`) |
 | **`d12` Decode (`B=1` / `B=64`, `v6e-1`)** | `30 tok/s` eager (`B=1`) / `1,895 tok/s` (`B=64`) | **`617 tok/s`** (`B=1`) / **`12,404 tok/s`** (`B=64`) | **`20.8×`** vs. eager / **`6.55×`** vs. pre-fix | `7.58 → 3.89 GiB` (Paged-RPA, `B=32`) |
 
@@ -500,6 +500,16 @@ Before authoring a custom attention kernel, we tested three intuitive low-effort
 - **Result (Dec 17)**:
   - **NUMA CPU pinning alone (`pin=1`)** delivered **`-2.47 to -3.27 ms`** on `d24 524k SSSL` (**`788.76 ms`**, **`43.22%` MFU**, **`664.7k tok/s`**, `0.47 ms` step-to-step spread, bit-identical loss `7.809208`), **`-4.07 ms`** on `d24 524k L` (**`811.58 ms`**, **`46.49%` MFU**, **`646.0k tok/s`**), and `-0.42 ms` on `d12 262k SSSL`.
   - **Subprocess pipe dataloader (`mp=1`)** added `+1.5–2.0 ms` over `pin` alone (the TPU execution queue at `ga=8` already hides sync `next(train_loader)`) and was reverted, keeping only the zero-risk 28-line CPU pinning in `common.py`.
+
+#### WS14: Fused Pallas Linear + Softcap + Online-Softmax Cross-Entropy (`43.97%` SSSL / `47.42%` L / `30.11%` d12!)
+- **Model anchor**: New [nanochat/tpu_chunked_ce.py](../nanochat/tpu_chunked_ce.py) wired into [nanochat/chunked_ce.py](../nanochat/chunked_ce.py) (`NANOCHAT_TPU_PALLAS_CE=1`).
+- **Objective**: Eliminate `[2048, 32768]` HBM logit (`268 MB`) and `d_raw` (`134 MB`) materialization, `num_chunks` `dw_accum` HBM read-modify-writes, WS10's `2.52 MiB` VREG spill, and the duplicate `lm_head.weight` `f32→bf16` cast in backward.
+- **What we built**: 2D `(BN=1024, BV=1024/2048)` tiled Pallas fwd (online-softmax + target compare in VMEM) and bwd (`BV=2048, sub_v=512` VMEM-resident `dw_acc` written once per vocab shard + donated `dx` accumulation, reusing `w_act` from forward). Standalone parity hit `1.9e-6` (`loss/lse`), `3e-8` (`dx`), and `1.8e-10` (`dw`), and **`21/21`** tests passed in [test_chunked_ce.py](../tests/test_chunked_ce.py).
+- **End-to-end 8-chip results (Dec 17, same-session A/B)**:
+  - **`d24 524k L`**: `811.16 →` **`795.60 ms`** (**`-15.56 ms`**, **`+0.91 pp`**, **`47.42%` MFU**, **`659.0k tok/s`**—under 800 ms!).
+  - **`d24 524k SSSL` (default speedrun)**: `790.22 →` **`775.23 ms`** (**`-14.99 ms`**, **`+0.83 pp`**, **`43.97%` MFU**, **`676.3k tok/s`**).
+  - **`d24 262k SSSL`**: **`416.82 ms`** (**`40.89%` MFU**, **`628.9k tok/s`**).
+  - **`d12 262k SSSL`**: `95.19 →` **`90.07 ms`** (**`-5.12 ms`**, **`+1.62 pp`**, **`30.11%` MFU**, **`2.91M tok/s`**—crossing 30% MFU!).
 
 ---
 

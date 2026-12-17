@@ -203,3 +203,45 @@ def test_tpu_compiled_chunked_ce_parity(loss_reduction):
     torch.testing.assert_close(loss_chk.cpu(), loss_ref.cpu(), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(x_chk.grad.cpu(), x_ref.grad.cpu(), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(w_chk.grad.cpu(), w_ref.grad.cpu(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not _is_tpu_available(), reason="TPU not available")
+@pytest.mark.parametrize("loss_reduction", ["mean", "none"])
+def test_tpu_pallas_chunked_ce_parity(loss_reduction, monkeypatch):
+    """WS14 Pallas fused CE matches jax.lax.scan reference in fwd and bwd under torch.compile."""
+    device = torch.device("tpu")
+    torch.manual_seed(11)
+    B, T, D, V = 2, 1024, 256, 2048  # N=2048 (>=1024), V=2048 (>=1024), D=256 (%128==0)
+    x_cpu = torch.randn(B, T, D, dtype=torch.bfloat16) * 0.5
+    w_cpu = torch.randn(V, D, dtype=torch.float32) * 0.02
+    targets_cpu = torch.randint(0, V, (B, T), dtype=torch.long)
+    targets_cpu[0, :33] = -1
+
+    targets = targets_cpu.to(device)
+    x_scan = x_cpu.to(device).requires_grad_(True)
+    w_scan = w_cpu.to(device).requires_grad_(True)
+    x_pal = x_cpu.to(device).requires_grad_(True)
+    w_pal = w_cpu.to(device).requires_grad_(True)
+
+    monkeypatch.setenv("NANOCHAT_TPU_PALLAS_CE", "0")
+    loss_scan = chunked_linear_cross_entropy(
+        x_scan, w_scan, targets, vocab_size=V, softcap=15.0, chunk_size=1024, loss_reduction=loss_reduction
+    )
+    if loss_reduction == "mean":
+        loss_scan.backward()
+    else:
+        loss_scan.backward(torch.ones_like(loss_scan))
+
+    monkeypatch.setenv("NANOCHAT_TPU_PALLAS_CE", "1")
+    loss_pal = chunked_linear_cross_entropy(
+        x_pal, w_pal, targets, vocab_size=V, softcap=15.0, chunk_size=1024, loss_reduction=loss_reduction
+    )
+    if loss_reduction == "mean":
+        loss_pal.backward()
+    else:
+        loss_pal.backward(torch.ones_like(loss_pal))
+
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(loss_pal.cpu(), loss_scan.cpu(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(x_pal.grad.cpu(), x_scan.grad.cpu(), atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(w_pal.grad.cpu(), w_scan.grad.cpu(), atol=1e-3, rtol=1e-3)

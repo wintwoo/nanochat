@@ -26,6 +26,21 @@ DEFAULT_TPU_CHUNK_SIZE = 2048
 
 _TPU_CHUNKED_CE_FWD_OP = None
 _TPU_CHUNKED_CE_BWD_OP = None
+_TPU_PALLAS_CE_FWD_OP = None
+_TPU_PALLAS_CE_BWD_OP = None
+
+
+def _use_tpu_pallas_ce() -> bool:
+    return os.environ.get("NANOCHAT_TPU_PALLAS_CE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _can_use_tpu_pallas_ce(x_flat: torch.Tensor, vocab_size: int) -> bool:
+    if not _use_tpu_pallas_ce() or x_flat.device.type != "tpu" or not _has_tpu_jax_op():
+        return False
+    if x_flat.dtype != torch.bfloat16 or x_flat.ndim != 2:
+        return False
+    N, D = x_flat.shape
+    return N >= 1024 and (N % 1024) == 0 and (D % 128) == 0 and vocab_size >= 1024 and (vocab_size % 1024) == 0
 
 
 def _has_tpu_jax_op() -> bool:
@@ -59,10 +74,57 @@ def _resolve_scan_chunk_size(num_tokens: int, chunk_size: int) -> int:
 
 
 def warmup_tpu_chunked_ce_ops():
-    """Register TPU jax.lax.scan custom ops outside torch.compile tracing."""
+    """Register TPU jax.lax.scan and Pallas chunked CE custom ops outside torch.compile tracing."""
     if _has_tpu_jax_op():
         _get_tpu_chunked_ce_fwd_op()
         _get_tpu_chunked_ce_bwd_op()
+        if _use_tpu_pallas_ce():
+            _get_tpu_pallas_ce_fwd_op()
+            _get_tpu_pallas_ce_bwd_op()
+
+
+def _get_tpu_pallas_ce_fwd_op():
+    global _TPU_PALLAS_CE_FWD_OP
+    if _TPU_PALLAS_CE_FWD_OP is not None:
+        return _TPU_PALLAS_CE_FWD_OP
+    import jax
+    from nanochat.tpu_chunked_ce import pallas_chunked_ce_fwd
+
+    @torch.tpu.pallas.jax_op("nanochat::pallas_lm_head_ce_fwd")
+    def _pallas_ce_fwd(
+        x: jax.Array,
+        w_act: jax.Array,
+        targets: jax.Array,
+        *,
+        softcap: float = 15.0,
+    ) -> tuple[jax.Array, jax.Array]:
+        return pallas_chunked_ce_fwd(x, w_act, targets, softcap=softcap)
+
+    _TPU_PALLAS_CE_FWD_OP = _pallas_ce_fwd
+    return _TPU_PALLAS_CE_FWD_OP
+
+
+def _get_tpu_pallas_ce_bwd_op():
+    global _TPU_PALLAS_CE_BWD_OP
+    if _TPU_PALLAS_CE_BWD_OP is not None:
+        return _TPU_PALLAS_CE_BWD_OP
+    import jax
+    from nanochat.tpu_chunked_ce import pallas_chunked_ce_bwd
+
+    @torch.tpu.pallas.jax_op("nanochat::pallas_lm_head_ce_bwd")
+    def _pallas_ce_bwd(
+        x: jax.Array,
+        w_act: jax.Array,
+        targets: jax.Array,
+        lse: jax.Array,
+        scale: jax.Array,
+        *,
+        softcap: float = 15.0,
+    ) -> tuple[jax.Array, jax.Array]:
+        return pallas_chunked_ce_bwd(x, w_act, targets, lse, scale, softcap=softcap)
+
+    _TPU_PALLAS_CE_BWD_OP = _pallas_ce_bwd
+    return _TPU_PALLAS_CE_BWD_OP
 
 
 def _get_tpu_chunked_ce_fwd_op():
@@ -224,12 +286,19 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
     def forward(ctx, x_flat, weight, targets_flat, vocab_size, softcap, chunk_size, reduction):
         padded_v = weight.size(0)
         w_act = (weight[:vocab_size] if vocab_size < padded_v else weight).to(dtype=x_flat.dtype)
+        use_tpu_pallas = _can_use_tpu_pallas_ce(x_flat, vocab_size)
         use_tpu_scan = (
-            x_flat.device.type == "tpu"
+            not use_tpu_pallas
+            and x_flat.device.type == "tpu"
             and _has_tpu_jax_op()
             and _resolve_scan_chunk_size(x_flat.size(0), chunk_size) > 0
         )
-        if use_tpu_scan:
+        if use_tpu_pallas:
+            eff_chunk = chunk_size
+            t_i32 = targets_flat.to(torch.int32)
+            fwd_op = _get_tpu_pallas_ce_fwd_op()
+            losses, lse = fwd_op(x_flat.contiguous(), w_act.contiguous(), t_i32.contiguous(), softcap=float(softcap))
+        elif use_tpu_scan:
             eff_chunk = _resolve_scan_chunk_size(x_flat.size(0), chunk_size)
             t_i32 = targets_flat.to(torch.int32)
             fwd_op = _get_tpu_chunked_ce_fwd_op()
@@ -238,11 +307,16 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
             eff_chunk = chunk_size
             losses, lse = _pytorch_chunked_ce_fwd(x_flat, w_act, targets_flat, float(softcap), eff_chunk)
 
-        ctx.save_for_backward(x_flat, weight, targets_flat, lse)
+        # Save w_act directly (lm_head is the last fwd / first bwd op, so reusing w_act
+        # adds zero peak HBM while avoiding a redundant f32->bf16 cast in backward).
+        ctx.save_for_backward(x_flat, w_act, targets_flat, lse)
+        ctx.padded_v = padded_v
+        ctx.weight_dtype = weight.dtype
         ctx.vocab_size = vocab_size
         ctx.softcap = float(softcap)
         ctx.chunk_size = eff_chunk
         ctx.reduction = reduction
+        ctx.use_tpu_pallas = use_tpu_pallas
         ctx.use_tpu_scan = use_tpu_scan
 
         if reduction == "mean":
@@ -258,10 +332,9 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        x_flat, weight, targets_flat, lse = ctx.saved_tensors
+        x_flat, w_act, targets_flat, lse = ctx.saved_tensors
         vocab_size = ctx.vocab_size
-        padded_v = weight.size(0)
-        w_act = (weight[:vocab_size] if vocab_size < padded_v else weight).to(dtype=x_flat.dtype)
+        padded_v = ctx.padded_v
 
         valid = targets_flat != -1
         valid_f = valid.to(torch.float32)
@@ -276,7 +349,18 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         else:
             scale = valid_f * grad_output.to(torch.float32)
 
-        if ctx.use_tpu_scan:
+        if ctx.use_tpu_pallas:
+            t_i32 = targets_flat.to(torch.int32)
+            bwd_op = _get_tpu_pallas_ce_bwd_op()
+            dx, dw = bwd_op(
+                x_flat.contiguous(),
+                w_act.contiguous(),
+                t_i32.contiguous(),
+                lse.contiguous(),
+                scale.contiguous(),
+                softcap=ctx.softcap,
+            )
+        elif ctx.use_tpu_scan:
             t_i32 = targets_flat.to(torch.int32)
             bwd_op = _get_tpu_chunked_ce_bwd_op()
             dx, dw = bwd_op(
@@ -299,7 +383,7 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
                 ctx.chunk_size,
             )
 
-        dw = dw.to(dtype=weight.dtype)
+        dw = dw.to(dtype=ctx.weight_dtype)
         if vocab_size < padded_v:
             dw = F.pad(dw, (0, 0, 0, padded_v - vocab_size))
 
